@@ -8,7 +8,7 @@ mkdir -p fixtures/public
 get() { # <number on asciinema.org> <name> <SHA-256>
   file=fixtures/public/$2.cast
   if ! echo "$3  $file" | shasum -a 256 -c - >/dev/null 2>&1; then
-    curl -fsSL --retry 3 -o "$file" "https://asciinema.org/a/$1.cast?dl=1"
+    curl -fsSL --connect-timeout 10 --max-time 60 -o "$file" "https://asciinema.org/a/$1.cast?dl=1"
     echo "$3  $file" | shasum -a 256 -c -
   fi
 }

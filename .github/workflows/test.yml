@@ -24,8 +24,8 @@ jobs:
       - run: blood test
       - run: blood build cli --release -o dist/bloodcast
       - run: blood build oracle --release -o dist/bloodcast-oracle
-      - run: scripts/public-casts.sh
-      - run: ./dist/bloodcast-oracle diff fixtures/public/*.cast fixtures/torture-*.cast
+      # Our own recordings. The public ones are for a computer of your own: asciinema.org does not have to serve our tests.
+      - run: ./dist/bloodcast-oracle diff studio/fixtures/*.cast site/public/casts/*.cast fixtures/torture-*.cast
       - run: pipx install asciinema==2.4.0
       - run: python3 scripts/verify-compat.py
       - run: python3 scripts/test-term.py dist/bloodcast

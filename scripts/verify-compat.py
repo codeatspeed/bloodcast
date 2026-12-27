@@ -32,6 +32,9 @@ FORBIDDEN = [
 tmp = tempfile.mkdtemp(prefix="bc_compat_")
 try:
     passed = 0
+    missing = [c[0] for c in CASES if c[0].startswith("fixtures/public/") and not os.path.exists(os.path.join(ROOT, c[0]))]
+    CASES = [c for c in CASES if c[0] not in missing]
+    if missing: print(f"  NOT TESTED, get them with scripts/public-casts.sh: {', '.join(missing)}")
     print("=== Compatibility & Secret-Scrub Verification Matrix ===")
     for rel, preset, extra in CASES:
         src = os.path.join(ROOT, rel)
