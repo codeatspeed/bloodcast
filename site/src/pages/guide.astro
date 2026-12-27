@@ -1,0 +1,11 @@
+---
+import Embed from "../components/Embed.astro";
+import Doc from "../layouts/Doc.astro";
+import * as guide from "../../../docs/guide.md";
+import { html, sections } from "../scripts/text";
+const parts = sections(await html(guide, "docs"));
+---
+<Doc title="bloodcast guide" description="Install bloodcast, put a recording on your page, and use every option of the player and of the command line." heading="Two lines of HTML" cast="release" parts={parts}>
+  <Fragment slot="lede">Set up the player here and copy the code. The full guide comes after it.</Fragment>
+  <Embed />
+</Doc>

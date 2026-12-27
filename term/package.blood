@@ -1,0 +1,11 @@
+Package {
+    name: "term"
+    src: "."
+    deps: [
+        Dep { name: "core" },
+        Dep { name: "commands" },
+        Dep { name: "pty", source: .Blood, allow_ffi: true },
+    ]
+    caps: [.Fs, .Env, .Stdio, .Clock]
+    ffi: Ffi { symbols: ["poll"] }
+}

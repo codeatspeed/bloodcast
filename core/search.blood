@@ -1,0 +1,186 @@
+/// Sub-millisecond rendered-frame fuzzy search (searches VT grid lines, never raw ANSI).
+namespace core
+
+pub struct SearchHit {
+    pub t: f64
+    pub row: u64
+    pub col: u64
+    pub score: i64
+    pub snippet: str
+}
+
+pub fn SearchHit.dup(h: SearchHit) -> SearchHit {
+    SearchHit { t: h.t, row: h.row, col: h.col, score: h.score, snippet: h.snippet.clone() }
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn is_word_boundary(prev: u8) -> bool {
+    prev == ' ' || prev == '/' || prev == '_' || prev == '-' || prev == '.'
+        || prev == ':' || prev == '(' || prev == '[' || prev == '\t' || prev == '='
+}
+
+priv fn query_has_upper(q: str) -> bool {
+    let i: u64 = 0u64
+    while i < q.len() {
+        let b = q.byte(i)
+        if b >= 'A' && b <= 'Z' { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Returns `.Some((score, match_start_col))` if `query` matches `line` as a subsequence.
+pub fn fuzzy_score_line(query: str, line: str, case_sensitive: bool) -> Option<(i64, u64)> {
+    let qn = query.len()
+    let ln = line.len()
+    if qn == 0u64 { return .Some((0i64, 0u64)) }
+    if qn > ln { return .None }
+    // Fast exact substring check first (highest priority, common case)
+    if ln >= qn {
+        let q0 = if case_sensitive { query.byte(0u64) } else { ascii_lower(query.byte(0u64)) }
+        let limit = ln - qn + 1u64
+        let start: u64 = 0u64
+        while start < limit {
+            let lb = if case_sensitive { line.byte(start) } else { ascii_lower(line.byte(start)) }
+            if lb == q0 {
+                let k: u64 = 1u64
+                let ok = true
+                while k < qn {
+                    let a = if case_sensitive { query.byte(k) } else { ascii_lower(query.byte(k)) }
+                    let b = if case_sensitive { line.byte(start + k) } else { ascii_lower(line.byte(start + k)) }
+                    if a != b { ok = false; break }
+                    k += 1u64
+                }
+                if ok {
+                    let bonus: i64 = 10000i64 + qn.to_i64() * 12i64
+                    if start == 0u64 || is_word_boundary(line.byte(start - 1u64)) {
+                        bonus += 25i64
+                    }
+                    // Prefer shorter lines
+                    bonus -= (ln - qn).to_i64()
+                    return .Some((bonus, start))
+                }
+            }
+            start += 1u64
+        }
+    }
+    // Subsequence greedy scored scan
+    let qi: u64 = 0u64
+    let li: u64 = 0u64
+    let first_col: u64 = 0u64
+    let last_match: u64 = 0u64
+    let streak: i64 = 0i64
+    let score: i64 = 0i64
+    while li < ln && qi < qn {
+        let qb = if case_sensitive { query.byte(qi) } else { ascii_lower(query.byte(qi)) }
+        let lb_raw = line.byte(li)
+        let lb = if case_sensitive { lb_raw } else { ascii_lower(lb_raw) }
+        if qb == lb {
+            if qi == 0u64 {
+                first_col = li
+            } else {
+                let gap = (li - last_match - 1u64).to_i64()
+                if gap == 0i64 {
+                    streak += 1i64
+                    score += 8i64 + streak * 3i64
+                } else {
+                    streak = 0i64
+                    score -= gap * 2i64
+                }
+            }
+            score += 10i64
+            if li == 0u64 || is_word_boundary(line.byte(li - 1u64)) {
+                score += 16i64
+            } else if li > 0u64 && lb_raw >= 'A' && lb_raw <= 'Z' {
+                let prev = line.byte(li - 1u64)
+                if prev >= 'a' && prev <= 'z' { score += 12i64 }
+            }
+            last_match = li
+            qi += 1u64
+        }
+        li += 1u64
+    }
+    if qi < qn { return .None }
+    score -= (ln / 16u64).to_i64()
+    .Some((score, first_col))
+}
+
+priv fn hit_better(a: SearchHit, b: SearchHit) -> bool {
+    if a.score != b.score { return a.score > b.score }
+    if a.t != b.t { return a.t < b.t }
+    a.row < b.row
+}
+
+priv fn sort_hits_desc(mut hits: Vec<SearchHit>) {
+    let n = hits.len()
+    if n < 2u64 { return }
+    let i: u64 = 1u64
+    while i < n {
+        let cur = hits[i].dup()
+        let j = i
+        while j > 0u64 && hit_better(cur, hits[j - 1u64]) {
+            hits[j] = hits[j - 1u64].dup()
+            j -= 1u64
+        }
+        hits[j] = cur
+        i += 1u64
+    }
+}
+
+pub fn search_index(idx: ReplayIndex, query: str, limit: u64) -> Vec<SearchHit> {
+    let results: Vec<SearchHit> = []
+    if query.len() == 0u64 { return results }
+    let cs = query_has_upper(query)
+    let cap = if limit == 0u64 { 50u64 } else { limit }
+    let n = idx.lines.len()
+    let i: u64 = 0u64
+    while i < n {
+        let ln = idx.lines[i]
+        if fuzzy_score_line(query, ln.text, cs) is .Some(m) {
+            let score = m.0
+            let col = m.1
+            // Deduplicate identical snippets keeping highest score (or earliest t)
+            let dup_idx: i64 = -1i64
+            let j: u64 = 0u64
+            while j < results.len() {
+                if results[j].snippet == ln.text {
+                    dup_idx = j.to_i64()
+                    break
+                }
+                j += 1u64
+            }
+            let cand = SearchHit {
+                t: ln.t,
+                row: ln.row,
+                col,
+                score,
+                snippet: ln.text.clone(),
+            }
+            if dup_idx >= 0i64 {
+                let di = dup_idx.to_u64()
+                if hit_better(cand, results[di]) {
+                    results[di] = cand
+                }
+            } else if results.len() < cap {
+                results.push(cand)
+            } else {
+                // Replace worst entry if cand beats it
+                let worst: u64 = 0u64
+                let k: u64 = 1u64
+                while k < results.len() {
+                    if hit_better(results[worst], results[k]) { worst = k }
+                    k += 1u64
+                }
+                if hit_better(cand, results[worst]) {
+                    results[worst] = cand
+                }
+            }
+        }
+        i += 1u64
+    }
+    sort_hits_desc(mut results)
+    results
+}

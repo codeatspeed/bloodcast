@@ -1,0 +1,35 @@
+---
+import Live from "../components/Live.astro";
+import Size from "../components/Size.astro";
+import Doc from "../layouts/Doc.astro";
+import * as text from "../../../BENCHMARKS.md";
+import results from "../../../bench/results.json";
+import { html, sections } from "../scripts/text";
+const parts = sections(await html(text, ""));
+const { latency, stressFixture, oracle } = results;
+const facts = [
+  [`${latency.parseIndexWasmMs.median.toFixed(0)} ms`, `to open a ${(stressFixture.bytes / 1e6).toFixed(0)} MB recording and index all of it`],
+  [`${latency.searchWasmMs.median.toFixed(2)} ms`, `to search its ${stressFixture.indexedLines.toLocaleString("en")} lines`],
+  [`${latency.seekWasmMs.median.toFixed(2)} ms`, "to jump to any moment in it"],
+  [`${oracle.aggregate.full}%`, `of ${oracle.aggregate.cells.toLocaleString("en")} screen cells match Blood's own terminal`],
+];
+---
+<Doc title="bloodcast benchmarks" description="What the bloodcast player costs to download, how fast it opens and searches a large recording, and how it is checked. Run it in your own browser." heading="Small, then fast" cast="release-raw" parts={parts}>
+  <Fragment slot="lede">Measured on an Apple M2. Run the live test to get your own numbers.</Fragment>
+  <section class="wrap facts">
+    {facts.map(([n, what]) => <p><b>{n}</b>{what}</p>)}
+  </section>
+  <p class="wrap note">Medians of the WebAssembly that browsers run, measured in Node.js. The recording is a simulated build of 45 minutes with 102,000 events. The native program opens it in {latency.parseIndexNativeMs.median.toFixed(0)} ms.</p>
+  <Live />
+  <section class="wrap">
+    <h2>What a visitor downloads</h2>
+    <Size />
+  </section>
+</Doc>
+
+<style>
+  .facts { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 2rem; padding-bottom: 1.8rem; }
+  .facts p { color: var(--soft); line-height: 1.4; }
+  .facts b { display: block; margin-bottom: 0.5rem; color: var(--ink); font-size: clamp(2.1rem, 4vw, 3.4rem); font-weight: 660; letter-spacing: -0.055em; line-height: 1; font-variant-numeric: tabular-nums; }
+  @media (max-width: 60rem) { .facts { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+</style>

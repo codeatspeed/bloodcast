@@ -1,0 +1,115 @@
+/// Studio patcher WASM cdylib ABI wrapping full `core` (scrub, presets, stasis, manifest, SVG, export).
+/// Lazy-loaded only by `studio/index.html`; never bundled into `<blood-cast>`.
+namespace bloodcast.studio
+
+priv struct BcsSession {
+    priv cast: core.CastFile
+    priv raw_orig: core.CastFile
+    priv idx: core.ReplayIndex
+    priv scratch: std.bytes.Bytes
+}
+
+priv fn write_out(src: [u8], mut out: [u8]) -> i64 {
+    if out.len() > 0u64 {
+        let _ = std.slice.copy_bytes(mut out, src)
+    }
+    src.len().to_i64()
+}
+
+priv fn theme_name(id: u32) -> str {
+    match id {
+        1u32 => "catppuccin",
+        2u32 => "gruvbox",
+        3u32 => "dracula",
+        _ => "tokyo-night",
+    }
+}
+
+@export("bcs_open")
+pub fn bcs_open(data: [u8]) -> u64 {
+    let cast = core.parse_cast(data) catch { core.CastError { .. } => return 0u64 }
+    let raw_orig = cast.dup()
+    let idx = core.build_index(cast)
+    let sess = BcsSession { cast, raw_orig, idx, scratch: std.bytes.Bytes.new() }
+    match std.hot.try_box_new_shared<BcsSession>(move sess) {
+        .Ok(h) => h,
+        .Err(_) => 0u64,
+    }
+}
+
+@export("bcs_close")
+pub fn bcs_close(h: u64) {
+    let _ = std.hot.try_box_drop<BcsSession>(h)
+}
+
+@export("bcs_apply")
+pub fn bcs_apply(h: u64, config_json: [u8], mut out: [u8]) -> i64 {
+    let .Some(s) = std.hot.try_box_take<BcsSession>(h) else { return -1i64 }
+    defer { std.hot.box_put<BcsSession>(h, move s) }
+    let cfg = core.parse_preset_config_json(config_json)
+    let res = core.patch_cast(s.raw_orig, cfg)
+    s.idx = core.build_index(res.cast)
+    s.cast = res.cast
+    s.scratch.clear()
+    let b = s.scratch
+    b.push_str("{\"origDuration\":")
+    core.push_f64_compact(mut b, res.orig_duration, 3u64)
+    b.push_str(",\"newDuration\":")
+    core.push_f64_compact(mut b, res.new_duration, 3u64)
+    b.push_str(",\"scrubCount\":")
+    b.push_u64(res.scrub_count)
+    b.push_str(",\"manifest\":")
+    core.push_manifest_json(mut b, s.cast.header.bloodcast)
+    b.push_byte('}')
+    let ret = write_out(b.view_of(), mut out)
+    s.scratch = b
+    ret
+}
+
+@export("bcs_set_manifest")
+pub fn bcs_set_manifest(h: u64, manifest_json: [u8]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<BcsSession>(h) else { return 0u32 }
+    defer { std.hot.box_put<BcsSession>(h, move s) }
+    s.cast.header.bloodcast = core.parse_manifest_json(manifest_json)
+    1u32
+}
+
+@export("bcs_export_cast")
+pub fn bcs_export_cast(h: u64, mut out: [u8]) -> i64 {
+    let .Some(s) = std.hot.try_box_take<BcsSession>(h) else { return -1i64 }
+    defer { std.hot.box_put<BcsSession>(h, move s) }
+    let bytes = core.write_cast(s.cast)
+    write_out(bytes.view_of(), mut out)
+}
+
+@export("bcs_render_svg")
+pub fn bcs_render_svg(h: u64, time_ms: u32, theme_id: u32, chrome: u32, mut out: [u8]) -> i64 {
+    let .Some(s) = std.hot.try_box_take<BcsSession>(h) else { return -1i64 }
+    defer { std.hot.box_put<BcsSession>(h, move s) }
+    let (term, _) = core.seek_to_time(s.cast, s.idx, time_ms.to_f64() / 1000.0)
+    let opts = core.SvgOptions {
+        theme: theme_name(theme_id),
+        chrome: chrome != 0u32,
+        title: s.cast.header.title.clone(),
+        show_cursor: false,
+        font_size: 14u64,
+    }
+    let svg = core.render_svg(term, s.cast.header.theme, s.cast.header.theme.present, opts)
+    let bs = std.bytes.of_str(svg)
+    write_out(bs.view_of(), mut out)
+}
+
+@export("bcs_root")
+pub fn bcs_root(flag: u32) -> u32 {
+    if flag == 0x4243_5355 {
+        let sample = std.bytes.of_str("{\"version\":2,\"width\":80,\"height\":24}\n[0.1,\"o\",\"hi\"]\n")
+        let h = bcs_open(sample.view_of())
+        let empty: [u8; 0] = []
+        let _ = bcs_apply(h, sample.view_of(), mut empty)
+        let _ = bcs_set_manifest(h, sample.view_of())
+        let _ = bcs_export_cast(h, mut empty)
+        let _ = bcs_render_svg(h, 0u32, 0u32, 1u32, mut empty)
+        bcs_close(h)
+    }
+    0x4243_5355
+}

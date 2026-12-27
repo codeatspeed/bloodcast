@@ -1,0 +1,28 @@
+---
+// The Studio of this repository, inside the website. Everything it needs has the same relative address here.
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import Footer from "../components/Footer.astro";
+import Header from "../components/Header.astro";
+import Page from "../layouts/Page.astro";
+const studio = readFileSync(join(process.cwd(), "../studio/index.html"), "utf8").split("<!-- studio -->")[1].split("<!-- /studio -->")[0]
+  // This page loads the player already.
+  .replace(/<script type="module"[^>]*><\/script>/, "");
+---
+<Page title="bloodcast playground" description="Open a terminal recording in your browser. Hide its secrets, shorten its waits, search it and save it. Nothing is uploaded.">
+  <header class="red">
+    <div class="wrap">
+      <Header />
+      <div class="open"><h1>Cut a recording</h1><p>It stays in your browser. Nothing is uploaded, and the file you save still plays in asciinema.</p></div>
+    </div>
+  </header>
+  <Fragment set:html={studio} />
+  <Footer />
+</Page>
+
+<style>
+  header { margin-bottom: 1.8rem; }
+  .open { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 0.8rem 3rem; padding: 1rem 0 1.8rem; }
+  h1 { font-size: clamp(2.6rem, 5.6vw, 4.6rem); }
+  p { flex: 0 1 27rem; font-weight: 500; line-height: 1.45; }
+</style>

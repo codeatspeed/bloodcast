@@ -1,0 +1,19 @@
+{
+  "name": "bloodcast",
+  "version": "0.1.0",
+  "description": "Play, search, trim and scrub terminal recordings (.cast): a command-line tool and a small web player that reads asciinema files",
+  "license": "MIT",
+  "type": "module",
+  "bin": { "bloodcast": "cli.js" },
+  "exports": {
+    ".": { "types": "./index.d.ts", "default": "./index.js" },
+    "./bloodcast.wasm": "./web/bloodcast.wasm",
+    "./web/*": "./web/*",
+    "./package.json": "./package.json"
+  },
+  "types": "./index.d.ts",
+  "files": ["index.js", "cli.js", "wasm.js", "index.d.ts", "bin", "web", "THIRD_PARTY.md", "licenses"],
+  "engines": { "node": ">=20" },
+  "repository": { "type": "git", "url": "git+https://github.com/codeatspeed/bloodcast.git" },
+  "keywords": ["asciinema", "asciicast", "cast", "terminal", "recording", "player", "web-component", "webassembly", "redaction"]
+}

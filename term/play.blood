@@ -1,0 +1,190 @@
+/// `bloodcast play` and `bloodcast cat`: show a recording in the terminal.
+namespace bloodcast.term
+
+/// Puts back what a recording may have changed: colors, the cursor, the part that scrolls, wrapping, letters drawn as lines,
+/// mouse, focus and color reports, held-back drawing, paste marks and key modes.
+priv const RESET: [u8] = b"\x1b[?2026l\x1b7\x1b[r\x1b8\x1b[0m\x1b(B\x0f\x1b[?7h\x1b[?25h\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\x1b[?1015l\x1b[?1016l\x1b[?1004l\x1b[?2031l\x1b[?2004l\x1b[?1l\x1b>"
+/// Keys as codes, in the way of Kitty and in the way of xterm. Sent only if the recording used them, as old terminals would print them.
+/// Some, such as Konsole, take the first for "back to the saved position", so save the position before it.
+priv const PLAIN_KEYS: [u8] = b"\x1b7\x1b[=0u\x1b8\x1b[>4;0m"
+
+priv struct PlayOptions {
+    path: str = ""
+    speed: f64 = 1.0
+    idle: f64 = -1.0
+    loop_: bool = false
+    pause_on_markers: bool = false
+}
+
+priv fn parse_play(args: [str]) -> Option<PlayOptions> {
+    let o = PlayOptions {}
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        i += 1u64
+        if a == "-l" || a == "--loop" { o.loop_ = true }
+        else if a == "-m" || a == "--pause-on-markers" { o.pause_on_markers = true }
+        else if (a == "-s" || a == "--speed" || a == "-i" || a == "--idle-time-limit") && i < args.len() {
+            let b = std.bytes.of_str(args[i])
+            i += 1u64
+            let .Some(n) = core.parse_f64_fast(b.view_of()) else { return .None }
+            if a == "-s" || a == "--speed" {
+                if n <= 0.0 { return .None }
+                o.speed = n
+            } else {
+                if n < 0.0 { return .None }
+                o.idle = n
+            }
+        }
+        else if !a.starts_with("-") && o.path.len() == 0u64 { o.path = a.clone() }
+        else { return .None }
+    }
+    if o.path.len() == 0u64 { return .None }
+    .Some(o)
+}
+
+priv fn load(path: str) -> Option<core.CastFile> needs { bloodcast.commands.Io } {
+    let .Some(data) = bloodcast.commands.Io.read(path) else {
+        bloodcast.commands.Io.note("bloodcast: cannot read ${path}")
+        return .None
+    }
+    let cast = core.parse_cast(data.view_of()) catch {
+        core.CastError { message, line } => {
+            bloodcast.commands.Io.note("bloodcast: ${path} is not a recording. Line ${line}: ${message}")
+            return .None
+        }
+    }
+    .Some(cast)
+}
+
+priv fn show(data: str) -> bool needs { std.os.Libc } {
+    let b = std.bytes.of_str(data)
+    put(1i32, b.view_of())
+}
+
+/// Leaves the second screen if the recording ended there.
+priv fn restore(cast: core.CastFile) needs { std.os.Libc } {
+    let alt = false
+    let coded = false
+    for e in cast.events {
+        if e.code != "o" { continue }
+        if e.data.contains("\x1b[>") || e.data.contains("\x1b[=") { coded = true }
+        // Positions count from 1, so 0 means that it is not there.
+        let on: u64 = try { e.data.rfind("\x1b[?1049h")? + 1u64 } catch { std.NotFound { .. } => 0u64 }
+        let off: u64 = try { e.data.rfind("\x1b[?1049l")? + 1u64 } catch { std.NotFound { .. } => 0u64 }
+        if on != off { alt = on > off }
+    }
+    // Each of the two screens has key modes of its own.
+    if coded { let _ = put(1i32, PLAIN_KEYS) }
+    if alt { let _ = put(1i32, b"\x1b[?1049l") }
+    if coded { let _ = put(1i32, PLAIN_KEYS) }
+    let _ = put(1i32, RESET)
+}
+
+/// Throws away answers that are still on their way, so that they don't end up in the shell.
+priv fn drain() needs { WaitSys, std.os.Libc } {
+    let left = 20u64
+    while left > 0u64 {
+        let (_, more) = wait_for(-1i32, 0i32, 30i32)
+        if !more || keys(0i32).len() == 0u64 { return }
+        left -= 1u64
+    }
+}
+
+priv enum Ending { Finished, Quit }
+
+priv fn play_once(cast: core.CastFile, o: PlayOptions, live: bool) -> Ending needs { WaitSys, std.os.Libc } {
+    let idle = if o.idle >= 0.0 { o.idle } else if cast.header.has_idle_time_limit { cast.header.idle_time_limit } else { 0.0 }
+    let keyboard = if live { 0i32 } else { -1i32 }
+    let paused = false
+    let to_marker = false
+    let held: Vec<u8> = []
+    let last: f64 = 0.0
+    let due = std.perf.now_ns()
+    let i: u64 = 0u64
+    while i < cast.events.len() {
+        let e = cast.events[i]
+        let gap = e.t - last
+        if gap < 0.0 { gap = 0.0 }
+        if idle > 0.0 && gap > idle { gap = idle }
+        if !to_marker { due += (gap / o.speed * 1000000000.0).to_u64() }
+        // Wait for the event's turn, listening for keys. A step ends the wait but not the pause.
+        let step = false
+        while !step && !to_marker {
+            let now = std.perf.now_ns()
+            if !paused && now >= due { break }
+            let ms = if paused { 1000u64 } else { (due - now) / 1000000u64 }
+            let (_, key) = wait_for(-1i32, keyboard, (if ms > 1000u64 { 1000u64 } else { ms }).to_i32())
+            if !key {
+                // Less than a millisecond left.
+                continue
+            }
+            let ks = keys(keyboard)
+            if ks.len() == 0u64 {
+                keyboard = -1i32
+                paused = false
+            }
+            for c in plain_keys(mut held, ks.view_of()) {
+                if c == 3u8 || c == 'q' { return .Quit }
+                if c == ' ' {
+                    paused = !paused
+                    if paused { gap = if due > now { (due - now).to_f64() } else { 0.0 } } else { due = std.perf.now_ns() + gap.to_u64() }
+                } else if c == '.' && paused {
+                    step = true
+                    gap = 0.0
+                } else if c == ']' {
+                    to_marker = true
+                }
+            }
+        }
+        if step { due = std.perf.now_ns() }
+        if e.code == "o" { if !show(e.data) { return .Quit } }
+        if e.code == "m" {
+            if to_marker || (o.pause_on_markers && keyboard >= 0i32) { paused = true }
+            if to_marker {
+                to_marker = false
+                due = std.perf.now_ns()
+            }
+        }
+        last = e.t
+        i += 1u64
+    }
+    .Finished
+}
+
+pub fn play(args: [str]) -> u8 needs { WaitSys, bloodcast.commands.Io, std.os.Libc } {
+    let .Some(o) = parse_play(args) else {
+        bloodcast.commands.Io.note("usage: bloodcast play <file.cast> [-s SPEED] [-i SECONDS] [-l] [-m]\nkeys: space pause, . step, ] next marker, q quit")
+        return 2u8
+    }
+    let .Some(cast) = load(o.path) else { return 1u8 }
+    if size_of(1i32) is .Some((c, r)) && (cast.header.width > c || cast.header.height > r) {
+        bloodcast.commands.Io.note("note: this was recorded at ${cast.header.width}x${cast.header.height}, and your terminal is ${c}x${r}")
+    }
+    let live = size_of(0i32) is .Some(_) && size_of(1i32) is .Some(_)
+    let raw = live && std.os.term_exit_enter_raw(0i32, 1i32) == 0i32
+    let end = play_once(cast, o, live)
+    while o.loop_ && end is .Finished && cast.events.len() > 0u64 {
+        restore(cast)
+        let _ = put(1i32, b"\x1b[2J\x1b[H")
+        end = play_once(cast, o, live)
+    }
+    if live { restore(cast) }
+    if raw { drain() }
+    if raw { let _ = std.os.term_exit_finish_for(1i32, 1i32) }
+    0u8
+}
+
+pub fn cat(args: [str]) -> u8 needs { bloodcast.commands.Io, std.os.Libc } {
+    if args.len() == 0u64 {
+        bloodcast.commands.Io.note("usage: bloodcast cat <file.cast>...")
+        return 2u8
+    }
+    for path in args {
+        let .Some(cast) = load(path) else { return 1u8 }
+        for e in cast.events {
+            if e.code == "o" { if !show(e.data) { return 1u8 } }
+        }
+    }
+    0u8
+}

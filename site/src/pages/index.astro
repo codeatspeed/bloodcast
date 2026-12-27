@@ -1,0 +1,178 @@
+---
+import Edge from "../components/Edge.astro";
+import Footer from "../components/Footer.astro";
+import Header from "../components/Header.astro";
+import Search from "../components/Search.astro";
+import Typed from "../components/Typed.astro";
+import Size from "../components/Size.astro";
+import sizes from "../data/sizes.json";
+import Page from "../layouts/Page.astro";
+const base = import.meta.env.BASE_URL.replace(/\/?$/, "/");
+const uses = [
+  ["bloodcast play demo.cast", "Plays it in your terminal"],
+  ["bloodcast search demo.cast error", "Finds the moment something was on the screen"],
+  ["bloodcast runbook demo.cast -o demo.md", "Writes down the commands, with their times, as Markdown"],
+  ["bloodcast poster demo.cast -o demo.svg", "Saves one frame as a sharp SVG"],
+  ["bloodcast bundle demo.cast -o demo.html", "Packs player and recording into one HTML file that works offline"],
+];
+---
+<Page title="bloodcast: terminal recordings without the secrets" description="Record your terminal, hide the secrets, cut the waiting, and put it on any page. A command-line tool and a small web player for asciinema recordings.">
+  <header class="red">
+    <div class="wrap">
+      <Header />
+      <div class="hero">
+        <h1>Record the terminal. <span>Cut the secrets.</span></h1>
+        <div>
+          <p>bloodcast takes the keys and the waiting out of a terminal recording, and plays it on any web page. It opens the ones you made with asciinema, too.</p>
+          <div class="go"><a class="button" href="#install">Get bloodcast</a><a href={`${base}playground/`}>Try it on a recording</a></div>
+        </div>
+      </div>
+    </div>
+    <Edge cast="demo" />
+  </header>
+
+  <main>
+    <div class="wrap stage">
+      <blood-cast id="demo" src={`${base}casts/demo.cast`} chrome loop no-hash cols="72" rows="18" fit="width" poster="npt:6.4"></blood-cast>
+      <noscript><img src={`${base}demo.svg`} alt="A recording: a token is hidden, then a test fails" width="100%" /></noscript>
+    </div>
+
+    <section class="wrap">
+      <h2>Record, cut, share</h2>
+      <ol class="steps">
+        <li>
+          <pre class="shell"><span class="p">$ </span>bloodcast rec demo.cast
+<span class="o">use your terminal as usual</span>
+<span class="p">$ </span>exit</pre>
+          <p>This saves what your terminal prints, as text with its timing. It works on Linux and on a Mac with Apple silicon. On an Intel Mac, <code>asciinema rec demo.cast</code> makes the same kind of file.</p>
+        </li>
+        <li>
+          <pre class="shell"><span class="p">$ </span>bloodcast patch demo.cast \
+    --preset ci --scrub \
+    -o cut.cast</pre>
+          <p>This hides the secrets, marks the errors and shortens the waits, spinners included. The result still plays in asciinema.</p>
+        </li>
+        <li>
+          <pre class="shell">&lt;blood-cast src=&quot;cut.cast&quot;&gt;
+&lt;/blood-cast&gt;
+
+</pre>
+          <p>One element puts it on your page. Or <code>bloodcast bundle cut.cast -o cut.html</code> makes a single HTML file that you can send to anyone.</p>
+        </li>
+      </ol>
+    </section>
+
+    <section class="wrap reads">
+      <div class="top2">
+        <h2>It reads the screen, not the file</h2>
+        <p class="say">A key that you type is saved one letter at a time, so searching the file finds nothing. bloodcast replays the recording and looks at the screen. Drag to see both.</p>
+      </div>
+    </section>
+    <Typed />
+    <section class="wrap miss">
+      <h3>What it misses</h3>
+      <p>We tried 711 example keys from the tests of another scanner. After <code>API_KEY=</code>, it hid 99% of them. Printed alone, with nothing to say what they are, 69%. So look through a recording before you share it, and replace any real key that was on the screen. <a href={`${base}how-it-works/#finding-a-secret-nobody-wrote-down`}>How it finds them</a></p>
+    </section>
+
+    <Search />
+
+    <section class="wrap">
+      <div class="top2">
+        <h2>Less than half the download</h2>
+        <p class="say">The player is {(sizes.gzip / 1000).toFixed(1)} KB compressed, with the terminal, the search and the waveform in it. It takes the options and events of asciinema-player, so you can swap the import.</p>
+      </div>
+      <Size />
+    </section>
+
+    <section class="wrap">
+      <h2>And from the terminal</h2>
+      <dl>
+        {uses.map(([command, what]) => <div><dt><code>{command}</code></dt><dd>{what}</dd></div>)}
+      </dl>
+    </section>
+
+    <section class="wrap thanks">
+      <h2>When to use asciinema</h2>
+      <div>
+        <p>It streams live, hosts recordings for you, and records on Intel Macs. bloodcast does none of that. If silence is all you want to cut, its idle limit does that too.</p>
+        <p class="say">You can use both: record there, cut here. asciinema made terminal recording what it is, and its open file format is why bloodcast can exist. The two projects are separate.</p>
+      </div>
+    </section>
+
+    <section class="red" id="install">
+      <div class="wrap">
+      <h2>Get bloodcast</h2>
+      <div class="get">
+        <div>
+          <pre class="shell" data-copy><span class="p">$ </span>npm install -g bloodcast
+<span class="p">$ </span>bloodcast rec demo.cast --scrub</pre>
+          <p class="note">For a web page, install it in your project and import it, or use two lines of HTML. <a href={`${base}guide/`}>Read the guide</a></p>
+        </div>
+        <ul>
+          <li><strong>Recording works on Linux</strong>, on any distribution, and on a Mac with Apple silicon and macOS 15. Everything else runs wherever Node.js 20 does.</li>
+          <li><strong>Use the terminal you like.</strong> It is tested, secrets included, in Kitty, Ghostty, iTerm2, Terminal, VS Code, WezTerm, Alacritty, GNOME Terminal, Konsole, xterm, tmux and screen.</li>
+          <li><strong>Nothing leaves your computer.</strong> There is no account and no telemetry, and the command never uses the network.</li>
+          <li><strong>It is early.</strong> Blood is a pre-alpha language, so expect rough edges.</li>
+        </ul>
+      </div>
+      </div>
+      <Edge cast="release-raw" />
+    </section>
+  </main>
+  <Footer />
+</Page>
+
+<script>
+  import "../scripts/copy";
+  // The edge of the red follows the player: what has not played yet is still red.
+  const player = document.querySelector<HTMLElement & { play(): Promise<void> }>("#demo")!;
+  const bars = [...document.querySelectorAll("header .edge i")];
+  let length = 0;
+  player.addEventListener("bloodcast-ready", (e) => {
+    length = (e as CustomEvent).detail.duration;
+    if (!matchMedia("(prefers-reduced-motion: reduce)").matches) setTimeout(() => player.play(), 900);
+  });
+  player.addEventListener("bloodcast-time", (e) => {
+    const at = length ? ((e as CustomEvent).detail.t / length) * bars.length : 0;
+    if (at > 0) bars.forEach((bar, i) => bar.classList.toggle("ahead", i >= at));
+  });
+</script>
+
+<style>
+  .hero { display: grid; grid-template-columns: minmax(0, 1fr) 24rem; gap: 1.8rem 3rem; align-items: end; padding: clamp(1.8rem, 4vw, 3.6rem) 0 clamp(1.2rem, 2.4vw, 2rem); }
+  h1 { font-size: clamp(3.1rem, 8.1vw, 7.6rem); line-height: 0.88; letter-spacing: -0.06em; }
+  h1 span { display: block; }
+  .hero p { font-size: 1.15rem; font-weight: 500; line-height: 1.42; }
+  .go { display: flex; flex-wrap: wrap; align-items: center; gap: 0.8rem 1.5rem; margin-top: 1.3rem; font-weight: 600; }
+  @media (max-width: 66rem) { .hero { grid-template-columns: minmax(0, 1fr); } .hero p { max-width: 34rem; } }
+  .stage { max-width: calc(66rem + 2 * var(--pad)); padding-top: clamp(1.2rem, 3vw, 2.4rem); }
+
+  .reads { padding-bottom: 0; }
+  main :global(#typed) { padding-block: 2.6rem 0; }
+  .steps { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 2rem 1.4rem; margin: 2.6rem 0 0; padding: 0; list-style: none; }
+  .steps li { display: flex; flex-direction: column; gap: 1.1rem; }
+  .steps p { color: var(--soft); }
+  .miss { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 5fr); gap: 0.8rem 2.5rem; padding-top: 1.2rem; }
+  .miss p { max-width: 46rem; font-size: 1.15rem; line-height: 1.5; }
+  @media (max-width: 56rem) { .steps, .miss { grid-template-columns: minmax(0, 1fr); } }
+
+  dl { margin: 2.4rem 0 0; }
+  dl div { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 0.3rem 3vw; padding-block: 1.15rem; border-top: 1px solid var(--line); }
+  dt { font-size: clamp(1rem, 1.5vw, 1.2rem); overflow-wrap: anywhere; }
+  dd { margin: 0; color: var(--soft); }
+  @media (max-width: 56rem) { dl div { grid-template-columns: minmax(0, 1fr); } }
+
+  .thanks, .get { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 1.6rem 4vw; }
+  .thanks > div { display: grid; gap: 1rem; font-size: 1.25rem; line-height: 1.45; }
+  .get { margin-top: 2.2rem; }
+  .get .note { margin-top: 1rem; }
+  #install { margin-top: clamp(2rem, 5vw, 4rem); padding-top: clamp(3rem, 6vw, 5.5rem); }
+  #install h2 { font-size: clamp(3rem, 8vw, 7rem); line-height: 0.9; }
+  #install pre { background: var(--black) !important; color: var(--ink); font-size: 1.05rem; }
+  #install .wrap { padding-bottom: 1.5rem; }
+  .get .note { color: inherit; font-size: 1rem; }
+  .get ul { display: grid; gap: 1rem; align-content: start; margin: 0; padding: 0; list-style: none; font-weight: 450; }
+  .get li + li { padding-top: 1rem; border-top: 1px solid rgb(0 0 0 / 0.3); }
+  .get strong { font-weight: 680; }
+  @media (max-width: 56rem) { .thanks, .get { grid-template-columns: minmax(0, 1fr); } }
+</style>

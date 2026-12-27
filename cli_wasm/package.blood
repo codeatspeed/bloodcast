@@ -1,0 +1,11 @@
+Package {
+    name: "cli_wasm"
+    src: "."
+    entry: "bloodcast.cli_wasm.bcc_run"
+    caps: []
+    deps: [Dep { name: "commands" }]
+    ffi: Ffi {
+        symbols: ["bcc_*"]
+        common: Link { ld_flags: ["--allow-undefined"] }
+    }
+}

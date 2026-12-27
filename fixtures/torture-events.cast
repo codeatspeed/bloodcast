@@ -1,0 +1,12 @@
+{"version":2,"width":80,"height":24,"title":"Torture Events","theme":{"fg":"#c0caf5","bg":"#1a1b26"},"custom_ext":{"flag":true,"ver":9}}
+[0.05, "o", "$ echo 'start'\r\n"]
+[0.1, "i", "echo 'start'\r"]
+[0.2, "o", "\u001b[38;5;208;48;5;236m256-COLOR\u001b[0m \u001b[38;2;255;10;128;48:2::10:20:30;1;3;4mRGB-TRUE\u001b[0m\r\n"]
+[0.3, "o", "\u001b(0lqqqqk\u001b(B  你好世界🚀⚡\r\n"]
+[0.4, "m", "before-alt"]
+[0.5, "z", "unknown-future-event-payload"]
+[0.6, "o", "\u001b[?1049h\u001b[2;4H\u001b[1;33mALT-SCREEN-ACTIVE\u001b[0m\u001b[?1049l"]
+[0.7, "r", "100x30"]
+[0.8, "o", "L1\r\nL2\r\nL3\r\nL4\r\n\u001b[2;4r\u001b[4;1H\nSCROLL-OK\u001b[r\r\n"]
+[0.9, "r", "60x18"]
+[1, "o", "After resize 60x18 DONE\r\n"]

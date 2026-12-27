@@ -1,0 +1,87 @@
+name: Test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood
+        run: |
+          curl -fsSLO https://github.com/anomalyco/blood/raw/v0.0.23/tools/install/install.sh
+          sh install.sh --version 0.0.23
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: blood pkg fetch
+      - run: blood check --all-errors
+      - run: blood test
+      - run: blood build cli --release -o dist/bloodcast
+      - run: blood build oracle --release -o dist/bloodcast-oracle
+      - run: scripts/public-casts.sh
+      - run: ./dist/bloodcast-oracle diff fixtures/public/*.cast fixtures/torture-*.cast
+      - run: pipx install asciinema==2.4.0
+      - run: python3 scripts/verify-compat.py
+      - run: python3 scripts/test-term.py dist/bloodcast
+
+  # The program for Linux as it is in the npm package, with musl in it, on both kinds of processor.
+  linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, cpu: x86_64 }
+          - { os: ubuntu-24.04-arm, cpu: aarch64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood and musl
+        run: |
+          curl -fsSLO https://github.com/anomalyco/blood/raw/v0.0.23/tools/install/install.sh
+          sh install.sh --version 0.0.23
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq musl-dev
+      - run: blood pkg fetch
+      - run: BLOOD_CPU=generic blood build cli --release --target ${{ matrix.cpu }}-unknown-linux-musl -o dist/bloodcast-linux
+      - name: Record and play in a simulated terminal
+        run: python3 scripts/test-term.py dist/bloodcast-linux
+      - name: The same on Alpine, which has no glibc
+        run: docker run --rm -v "$PWD:/w:ro" alpine:3.23 sh -c "apk add -q python3 procps coreutils && python3 /w/scripts/test-term.py /w/dist/bloodcast-linux"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bloodcast-${{ matrix.cpu }}
+          path: dist/bloodcast-linux
+
+  # Real terminal apps, with real keys, on a screen that nobody sees. The pictures are kept with the run.
+  terminals:
+    needs: linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: bloodcast-x86_64
+          path: dist
+      - name: Install the terminals
+        run: |
+          curl -fsSL -o ghostty.deb https://github.com/mkasberg/ghostty-ubuntu/releases/download/1.3.1-0-ppa2/ghostty_1.3.1-0.ppa2_amd64_24.04.deb
+          curl -fsSL -o wezterm.deb https://github.com/wezterm/wezterm/releases/download/20240203-110809-5046fc22/wezterm-20240203-110809-5046fc22.Ubuntu22.04.deb
+          echo "478d440153ef544426418efc7d6d8901715359f452c46be29071901a94b8cd47  ghostty.deb
+          86358dab5794a4fb63f7c91dd68d4fdc3da58faad648a58fc77d2bd51c7b0686  wezterm.deb" | sha256sum -c
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends xvfb openbox xdotool imagemagick dbus-x11 libgl1-mesa-dri libegl-mesa0 libglx-mesa0 fonts-dejavu-core kitty alacritty gnome-terminal konsole xterm tmux screen ./ghostty.deb ./wezterm.deb >/dev/null
+      - run: chmod +x dist/bloodcast-linux && python3 scripts/test-terminals.py dist/bloodcast-linux pictures
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pictures
+          path: pictures

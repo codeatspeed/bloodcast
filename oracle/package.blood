@@ -1,0 +1,11 @@
+Package {
+    name: "oracle"
+    src: "."
+    entry: "bloodcast.oracle.main"
+    deps: [
+        Dep { name: "core" },
+        Dep { name: "vt", source: .Blood },
+        Dep { name: "fuzzy", source: .Blood },
+    ]
+    caps: [.Fs, .Env, .Stdio]
+}

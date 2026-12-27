@@ -1,0 +1,70 @@
+/* A poster in two inks: blood red and black. Red is the ground of every first screen, and on black it
+   only marks what bloodcast did or found. */
+@font-face { font-family: Geist; src: url("@fontsource-variable/geist/files/geist-latin-wght-normal.woff2") format("woff2"); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: "Geist Mono"; src: url("@fontsource-variable/geist-mono/files/geist-mono-latin-wght-normal.woff2") format("woff2"); font-weight: 100 900; font-display: swap; }
+:root {
+  --red: #ff4a60;
+  --black: #0b0a0b;
+  --panel: #161416;
+  --line: #2f2a2e;
+  --ink: #f4f1f2;
+  --soft: #aba3a7;
+  --wide: 80rem;
+  --pad: clamp(1.1rem, 4vw, 3.5rem);
+  --mono: "Geist Mono", ui-monospace, monospace;
+  color-scheme: dark;
+}
+*, *::before, *::after { box-sizing: border-box; }
+html { background: var(--black); scroll-behavior: smooth; }
+body { margin: 0; color: var(--ink); background: var(--black); font: 400 1.0625rem/1.55 Geist, system-ui, sans-serif; -webkit-font-smoothing: antialiased; overflow-x: clip; }
+h1, h2, h3, p { margin: 0; }
+h1, h2 { font-weight: 680; letter-spacing: -0.05em; line-height: 0.95; text-wrap: balance; }
+h2 { font-size: clamp(2.3rem, 5vw, 4.1rem); }
+h3 { font-size: 1.2rem; font-weight: 620; letter-spacing: -0.02em; line-height: 1.25; }
+p { text-wrap: pretty; }
+a { color: inherit; text-underline-offset: 0.2em; text-decoration-thickness: 1px; text-decoration-color: rgb(255 255 255 / 0.4); }
+a:hover { text-decoration-color: currentColor; }
+code, pre, kbd { font-family: var(--mono); font-size: 0.9em; font-variant-ligatures: none; }
+button, input, select { font: inherit; color: inherit; }
+:focus-visible { outline: 2px solid var(--red); outline-offset: 3px; border-radius: 4px; }
+::selection { background: var(--red); color: var(--black); }
+
+.wrap { width: 100%; max-width: calc(var(--wide) + 2 * var(--pad)); margin-inline: auto; padding-inline: var(--pad); }
+section.wrap { padding-block: clamp(3rem, 6vw, 5.5rem); }
+.say { max-width: 36rem; color: var(--soft); font-size: clamp(1.08rem, 1.4vw, 1.2rem); line-height: 1.5; }
+.say strong, .note strong { color: var(--ink); font-weight: 600; }
+.note { color: var(--soft); font-size: 0.95rem; }
+blood-cast { display: block; width: 100%; }
+
+/* A heading on the left and what it means on the right. */
+.top2 { display: grid; grid-template-columns: minmax(0, 7fr) minmax(0, 5fr); gap: 1.4rem 4vw; align-items: end; }
+@media (max-width: 56rem) { .top2 { grid-template-columns: minmax(0, 1fr); } }
+
+.button { display: inline-flex; align-items: center; min-height: 3.1rem; padding: 0.5rem 1.35rem; border: 0; border-radius: 0.8rem; background: var(--ink); color: var(--black); font-weight: 600; text-decoration: none; cursor: pointer; transition: transform 0.15s; }
+.button:hover { transform: translateY(-2px); }
+.red { background: var(--red); color: var(--black); --mark: var(--black); }
+.red a { text-decoration-color: rgb(0 0 0 / 0.45); }
+.red a:hover { text-decoration-color: currentColor; }
+.red :focus-visible { outline-color: var(--black); }
+.red ::selection { background: var(--black); color: var(--red); }
+.red .button { background: var(--black); color: var(--ink); }
+
+/* Commands, with a button that copies them. */
+.copy { position: relative; }
+.copy button { position: absolute; top: 0.6rem; right: 0.6rem; min-height: 2.2rem; padding: 0 0.8rem; border: 0; border-radius: 0.5rem; background: #2c272b; color: var(--ink); font-size: 0.88rem; font-weight: 500; cursor: pointer; }
+.copy button:hover { background: #3b353a; }
+pre.shell, .text pre { margin: 0; padding: 1.1rem 1.25rem; overflow-x: auto; border-radius: 0.9rem; background: var(--panel) !important; font-size: 0.92rem; line-height: 1.75; }
+pre.shell .p { color: var(--red); user-select: none; }
+pre.shell .o { color: var(--soft); }
+
+/* Bars to compare. */
+.bars { display: grid; gap: 1.1rem; margin: 0; padding: 0; list-style: none; }
+.bars li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0.35rem 1rem; align-items: baseline; }
+.bars i { grid-column: 1 / -1; height: 2.6rem; min-width: 3px; border-radius: 0.5rem; background: #4a4247; }
+.bars .us i { background: var(--red); }
+.bars b { font-size: 1.35rem; font-weight: 620; letter-spacing: -0.03em; font-variant-numeric: tabular-nums; }
+.bars span { color: var(--soft); }
+.bars .us span { color: var(--ink); font-weight: 600; }
+
+.scroll { overflow-x: auto; }
+@media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } *, *::before { transition: none !important; } }

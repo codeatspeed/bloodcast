@@ -1,0 +1,89 @@
+---
+// Runs the player's WebAssembly in this browser, on the build recording repeated to about 5 MB.
+const base = import.meta.env.BASE_URL.replace(/\/?$/, "/");
+const rows = [["open", "Open and index", "MB/s"], ["search", "Search", "ms"], ["seek", "Jump to a moment", "ms"]];
+---
+<section class="wrap" id="live" data-base={base}>
+  <div class="top2">
+    <h2>Now on your computer</h2>
+    <div><p class="say">This repeats the recording of our build until it is 5 MB long, then opens it, searches it and jumps around in it.</p></div>
+  </div>
+  <button class="button" type="button">Run it here</button>
+  <dl>{rows.map(([id, name, unit]) => <div><dt>{name}</dt><dd id={id}><b>–</b> {unit}</dd></div>)}</dl>
+  <p class="note" role="status"></p>
+</section>
+
+<style>
+  .button { margin-top: 1.8rem; background: var(--red); }
+  .button:disabled { opacity: 0.6; cursor: default; transform: none; }
+  dl { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 2rem; margin: 2.2rem 0 1rem; }
+  dl div { padding-top: 1rem; border-top: 1px solid var(--line); }
+  dd { margin: 0.4rem 0 0; color: var(--soft); }
+  b { color: var(--ink); font-size: clamp(1.8rem, 3.4vw, 2.8rem); font-weight: 640; letter-spacing: -0.05em; font-variant-numeric: tabular-nums; }
+  @media (max-width: 40rem) { dl { grid-template-columns: minmax(0, 1fr); gap: 1rem; } }
+</style>
+
+<script>
+  const at = document.querySelector<HTMLElement>("#live")!, base = at.dataset.base!, button = at.querySelector("button")!, note = at.querySelector(".note")!;
+  const put = (id: string, value: string) => (at.querySelector(`#${id} b`)!.textContent = value);
+  const median = (xs: number[]) => xs.sort((a, b) => a - b)[xs.length >> 1];
+  const rest = () => new Promise((r) => setTimeout(r, 20));
+
+  /** One recording after another, until it is `bytes` long. */
+  function repeat(text: string, bytes: number) {
+    const [head, ...lines] = text.trimEnd().split("\n"), body = lines.filter((l) => JSON.parse(l)[1] === "o").join("\n");
+    return new TextEncoder().encode(head + "\n" + (body + "\n").repeat(Math.ceil(bytes / body.length)));
+  }
+
+  async function run() {
+    const [wasm, text] = await Promise.all([fetch(`${base}dist/bloodcast.wasm`).then((r) => r.arrayBuffer()), fetch(`${base}casts/release-raw.cast`).then((r) => r.text())]);
+    const cast = repeat(text, 5e6);
+    const { exports } = (await WebAssembly.instantiate(wasm, {})).instance;
+    const ex = exports as unknown as { memory: WebAssembly.Memory; __wasm_call_ctors?(): void; blood_alloc(n: number, a: number): number; blood_free(p: number, n: number): void; bc_open(p: number, n: number, idle: number): bigint; bc_close(h: bigint): void; bc_search(h: bigint, q: number, n: number, limit: number, p: number, room: number): bigint; bc_seek(h: bigint, ms: number, p: number, room: number): bigint };
+    ex.__wasm_call_ctors?.();
+    const give = (data: Uint8Array) => { const p = ex.blood_alloc(data.length, 16) >>> 0; new Uint8Array(ex.memory.buffer, p, data.length).set(data); return p; };
+
+    let handle = 0n;
+    const opened: number[] = [];
+    for (let i = 0; i < 6; i++) {
+      if (handle) ex.bc_close(handle);
+      const p = give(cast), start = performance.now();
+      handle = ex.bc_open(p, cast.length, 0);
+      if (i) opened.push(performance.now() - start);
+      ex.blood_free(p, cast.length);
+      await rest();
+    }
+    put("open", (cast.length / 1e6 / (median(opened) / 1000)).toFixed(0));
+
+    // Asking with no room to write does all the work, and each question differs from the one before, so nothing is reused.
+    const words = ["passed", "gzip", "wasm", "budget", "LICENSE", "duration", "blood test", "nowhere"].map((w) => new TextEncoder().encode(w));
+    const asked = words.map((w) => [give(w), w.length]);
+    const searches: number[] = [];
+    for (let round = 0; round < 15; round++) {
+      const start = performance.now();
+      for (const [p, n] of asked) ex.bc_search(handle, p, n, 20, 0, 0);
+      searches.push((performance.now() - start) / asked.length);
+    }
+    await rest();
+    put("search", median(searches).toFixed(2));
+
+    const length = 40_300 * Math.floor(cast.length / text.length), seeks: number[] = [];
+    for (let round = 0; round < 15; round++) {
+      const start = performance.now();
+      for (let i = 0; i < 40; i++) ex.bc_seek(handle, Math.floor(Math.random() * length), 0, 0);
+      seeks.push((performance.now() - start) / 40);
+    }
+    put("seek", median(seeks).toFixed(2));
+    ex.bc_close(handle);
+    note.textContent = `Medians. The recording is ${(cast.length / 1e6).toFixed(1)} MB.`;
+  }
+
+  button.addEventListener("click", async () => {
+    button.disabled = true;
+    note.textContent = "Running…";
+    await rest();
+    await run().catch((e: Error) => { note.textContent = `It did not run: ${e.message}`; });
+    button.disabled = false;
+    button.textContent = "Run it again";
+  });
+</script>

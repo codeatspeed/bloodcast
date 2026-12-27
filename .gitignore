@@ -1,0 +1,29 @@
+/target/
+/dist/*.raw.wasm
+/dist/bloodcast-oracle
+/fixtures/stress-10mb.cast
+*.o
+*.tmp
+.DS_Store
+/dist/bloodcast
+/dist/bloodcast-cli.wasm
+/npm/bin/
+/npm/web/
+/npm/README.md
+/npm/LICENSE
+/npm/THIRD_PARTY.md
+/npm/licenses/
+# Other people's recordings: scripts/public-casts.sh
+/fixtures/public/
+*.tgz
+# Made by site/scripts/prepare.mjs
+/site/public/dist/
+/site/public/docs/
+/site/public/licenses/
+/site/public/playground/
+/site/public/llms.txt
+/site/src/data/sizes.json
+/site/node_modules/
+/site/dist/
+/site/.astro/
+__pycache__/

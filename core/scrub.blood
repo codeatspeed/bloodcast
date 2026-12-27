@@ -1,0 +1,1249 @@
+/// Forensic secret auto-scrubber operating on the reconstructed VT grid with cell provenance.
+/// Catches secrets split across events, typed char-by-char, or interleaved with ANSI escapes,
+/// and rewrites only the originating event byte spans while preserving cursor layout.
+namespace core
+
+pub struct ScrubOptions {
+    pub scrub_secrets: bool = true
+    pub scrub_pii: bool = false
+    pub scrub_high_entropy: bool = false
+    pub custom_strings: Vec<str> = []
+}
+
+pub struct ScrubReport {
+    pub redactions: u64 = 0u64
+    pub kinds: Vec<str> = []
+}
+
+/// No source byte: blank cells and other text that no event printed.
+priv const NO_KEY: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+/// Mark for characters typed and then deleted inside a secret.
+priv const FILL: u64 = 0xFFFF_FFFFu64
+
+/// Characters to redact. A key is `event index << 32 | byte offset` of the character's first byte.
+/// A mark is `position in the secret << 32 | secret length`, both counted in characters.
+priv struct Marks {
+    at: Map<u64, u64>
+    keys: Vec<u64>
+    secrets: Vec<Vec<u8>>
+    /// Shortest fragment of `secrets[i]` that is redacted wherever else it appears.
+    min_frag: Vec<u64>
+    seen: Map<str, u64>
+    kinds: Vec<str>
+}
+
+priv fn marks_new() -> Marks {
+    Marks { at: Map.new(), keys: [], secrets: [], min_frag: [], seen: Map.new(), kinds: [] }
+}
+
+priv fn mark_key(mut m: Marks, key: u64, pos: u64, len: u64) {
+    if key == NO_KEY { return }
+    let old: u64 = 0u64
+    let had = false
+    if m.at.get_view(key) is .Some(v) { old = v & 0xFFFF_FFFFu64; had = true }
+    if had && old >= len { return }
+    if !had { m.keys.push(key) }
+    m.at.insert(key, (pos << 32) | len)
+}
+
+priv fn starts_with_bytes(s: [u8], pre: [u8]) -> bool {
+    s.len() >= pre.len() && std.bytes.eq(s[0u64..pre.len()], pre)
+}
+
+priv fn remember_secret(mut m: Marks, val: [u8], kind: str) {
+    let n = val.len()
+    if n < 8u64 || m.secrets.len() >= 4096u64 { return }
+    // Values read as words more often than tokens do, so they need a longer match.
+    let frag = if kind == "env_secret" || kind == "custom" || kind == "password" {
+        std.num.max(8u64, n * 3u64 / 4u64)
+    } else {
+        std.num.min(12u64, std.num.max(8u64, n / 2u64))
+    }
+    let name = std.text.from_utf8_lossy(val)
+    if m.seen.contains(name) { return }
+    m.seen.insert(name, 1u64)
+    // A secret typed key by key is found again at each length: keep the longest.
+    let last = m.secrets.len()
+    if last > 0u64 && starts_with_bytes(val, m.secrets[last - 1u64].view_of()) {
+        m.secrets[last - 1u64] = val.to_vec()
+        m.min_frag[last - 1u64] = frag
+        return
+    }
+    m.secrets.push(val.to_vec())
+    m.min_frag.push(frag)
+}
+
+priv fn mark_span(mut m: Marks, s: [u8], keys: [u64], a: u64, b: u64, kind: str) {
+    if b <= a { return }
+    let count: u64 = 0u64
+    let i = a
+    while i < b {
+        if (s[i] & 0xC0u8) != 0x80u8 { count += 1u64 }
+        i += 1u64
+    }
+    let pos: u64 = 0u64
+    i = a
+    while i < b {
+        if (s[i] & 0xC0u8) != 0x80u8 {
+            mark_key(mut m, keys[i], pos, count)
+            pos += 1u64
+        }
+        i += 1u64
+    }
+    if !m.kinds.contains(kind) { m.kinds.push(kind.clone()) }
+    if kind != "ipv4" && kind != "email" && kind != "cookie" && kind != "fragment" && kind != "private_key" {
+        remember_secret(mut m, s[a..b], kind)
+    }
+}
+
+priv fn is_upper(b: u8) -> bool { b >= 'A' && b <= 'Z' }
+priv fn is_lower(b: u8) -> bool { b >= 'a' && b <= 'z' }
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+priv fn is_alnum(b: u8) -> bool { is_upper(b) || is_lower(b) || is_digit(b) }
+priv fn is_upper_alnum(b: u8) -> bool { is_upper(b) || is_digit(b) }
+priv fn is_b64url(b: u8) -> bool { is_alnum(b) || b == '_' || b == '-' }
+priv fn is_token_char(b: u8) -> bool { is_alnum(b) || b == '.' || b == '_' || b == '~' || b == '+' || b == '/' || b == '=' || b == '-' }
+priv fn is_ident_char(b: u8) -> bool { is_alnum(b) || b == '_' || b == '-' || b == '.' }
+
+priv fn to_upper_ascii(b: u8) -> u8 {
+    if b >= 'a' && b <= 'z' { b - 32u8 } else { b }
+}
+
+priv fn slice_eq_str(s: [u8], pos: u64, lit: str) -> bool {
+    let n = lit.len()
+    if pos + n > s.len() { return false }
+    let i: u64 = 0u64
+    while i < n {
+        if s[pos + i] != lit.byte(i) { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn slice_eq_ci(s: [u8], pos: u64, lit: str) -> bool {
+    let n = lit.len()
+    if pos + n > s.len() { return false }
+    let i: u64 = 0u64
+    while i < n {
+        if to_upper_ascii(s[pos + i]) != to_upper_ascii(lit.byte(i)) { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv const LABEL: str = "[REDACTED]"
+
+/// Replacement for one character, the same width as the original so the layout holds.
+priv fn push_repl(mut out: std.bytes.Bytes, mark: u64, width: u8) {
+    let pos = mark >> 32
+    let len = mark & 0xFFFF_FFFFu64
+    if len < 10u64 || pos == FILL {
+        out.push_byte('*')
+    } else if pos < 10u64 {
+        out.push_byte(LABEL.byte(pos))
+    } else {
+        out.push_byte(' ')
+    }
+    if width == 2u8 { out.push_byte(if len < 10u64 { '*' } else { ' ' }) }
+}
+
+priv fn utf8_len(b: u8) -> u64 {
+    if b < 0x80u8 { 1u64 } else if b >= 0xF0u8 { 4u64 } else if b >= 0xE0u8 { 3u64 } else { 2u64 }
+}
+
+priv fn is_benign_value(s: [u8]) -> bool {
+    if s.len() < 6u64 { return true }
+    if slice_eq_ci(s, 0u64, "[REDACTED]") && s.len() == 10u64 { return true }
+    if slice_eq_ci(s, 0u64, "true") && s.len() == 4u64 { return true }
+    if slice_eq_ci(s, 0u64, "false") && s.len() == 5u64 { return true }
+    if slice_eq_ci(s, 0u64, "null") && s.len() == 4u64 { return true }
+    if slice_eq_ci(s, 0u64, "none") && s.len() == 4u64 { return true }
+    // Placeholder like <your-key> or ${VAR}
+    let stars = true
+    for b in s { if b != '*' { stars = false } }
+    if stars { return true }
+    if s[0] == '<' || is_reference(s) { return true }
+    false
+}
+
+/// True if `name` holds `lit`, which is in capitals. `api-key`, `api_key` and `apiKey` are the same.
+priv fn name_has(name: [u8], lit: str) -> bool {
+    let i: u64 = 0u64
+    while i < name.len() {
+        let p = i
+        let k: u64 = 0u64
+        while p < name.len() && k < lit.len() {
+            let b = name[p]
+            if k > 0u64 && (b == '_' || b == '-' || b == '.' || b == ' ') { p += 1u64; continue }
+            if to_upper_ascii(b) != lit.byte(k) { break }
+            p += 1u64
+            k += 1u64
+        }
+        if k == lit.len() { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn key_is_secret_name(key: [u8]) -> bool {
+    name_has(key, "SECRET") || name_has(key, "TOKEN") || name_has(key, "PASSWORD") || name_has(key, "PASSWD")
+        || name_has(key, "PASSPHRASE") || name_has(key, "APIKEY") || name_has(key, "ACCESSKEY")
+        || name_has(key, "PRIVATEKEY") || name_has(key, "ACCOUNTKEY") || name_has(key, "SIGNINGKEY")
+        || name_has(key, "ENCRYPTIONKEY") || name_has(key, "MASTERKEY") || name_has(key, "CREDENTIAL")
+        || ends_with_ci(key, "_PASS") || ends_with_ci(key, "_PWD")
+}
+
+priv fn ends_with_ci(s: [u8], lit: str) -> bool {
+    s.len() >= lit.len() && slice_eq_ci(s, s.len() - lit.len(), lit)
+}
+
+/// Text before a value that may only say what it is: `Stripe key: ...`, `AWS Secret Access Key [None]: ...`.
+priv fn label_is_secret(label: [u8]) -> bool {
+    key_is_secret_name(label) || name_has(label, "KEY") || name_has(label, "AUTH") || names_service(label)
+}
+
+/// True if a value under such a label looks made by a machine, unlike a word, a version or a file name.
+priv fn is_random_value(v: [u8]) -> bool {
+    if v.len() < 16u64 || v[0] == '/' || v[0] == '.' || v[0] == '-' { return false }
+    let run: u64 = 0u64
+    let up = false
+    let low = false
+    let dig = false
+    let ok = false
+    for b in v {
+        if is_alnum(b) {
+            run += 1u64
+            if is_digit(b) { dig = true } else if is_upper(b) { up = true } else { low = true }
+            if (run >= 8u64 && dig && (up || low)) || (run >= 16u64 && up && low) { ok = true }
+        } else {
+            run = 0u64
+            up = false
+            low = false
+            dig = false
+        }
+    }
+    ok && shannon_entropy(v) >= 3.0
+}
+
+/// The end of a key that starts at `i` in a way that only keys do, such as `sk-ant-` or `glpat-`.
+priv fn match_shape(s: [u8], i: u64) -> Option<u64> {
+    if i > 0u64 && (is_alnum(s[i - 1u64]) || s[i - 1u64] == '_') { return .None }
+    let .Some(k) = key_shape_at(s, i) else { return .None }
+    let a = i + k.start
+    let p = a
+    let up = false
+    let low = false
+    let dig = false
+    while p < s.len() {
+        let b = s[p]
+        if is_digit(b) { dig = true } else if is_upper(b) { up = true } else if is_lower(b) { low = true }
+        else if b != '-' && b != '_' && !(k.chars >= 1u8 && b == '.') && !(k.chars == 2u8 && is_token_char(b)) { break }
+        p += 1u64
+    }
+    while p > a && s[p - 1u64] == '.' { p -= 1u64 }
+    if p - a < k.need || !(dig || (up && low)) || shannon_entropy(s[a..p]) < 2.5 { return .None }
+    .Some(p)
+}
+
+/// The password in `scheme://name:password@host`, or the token in `https://token@host`. `i` is at `://`.
+priv fn match_url_secret(s: [u8], i: u64) -> Option<(u64, u64)> {
+    let a = i + 3u64
+    let p = a
+    let colon: u64 = 0u64
+    while p < s.len() && s[p] != '@' {
+        let b = s[p]
+        if b <= ' ' || b == '/' || b == '"' || b == '\'' || b == '<' || b == '`' { return .None }
+        if b == ':' && colon == 0u64 { colon = p + 1u64 }
+        p += 1u64
+    }
+    if p >= s.len() { return .None }
+    if colon > 0u64 {
+        if p == colon || is_reference(s[colon..p]) { return .None }
+        return .Some((colon, p))
+    }
+    if is_random_value(s[a..p]) { .Some((a, p)) } else { .None }
+}
+
+/// `$NAME`, `${NAME}` and `$(command)` only say where a secret comes from.
+priv fn is_reference(v: [u8]) -> bool {
+    if v.len() < 2u64 || v[0] != '$' { return false }
+    if v[1] == '{' || v[1] == '(' { return true }
+    for b in v[1u64..v.len()] { if !is_upper(b) && !is_digit(b) && b != '_' { return false } }
+    true
+}
+
+/// `max_tokens=200000` counts tokens, and `"css-tokens": "^2.0.0"` is a version.
+priv fn is_token_count(key: [u8], val: [u8]) -> bool {
+    let plural = false
+    let i: u64 = 0u64
+    while i < key.len() {
+        if (slice_eq_ci(key, i, "TOKENS") || slice_eq_ci(key, i, "SECRETS")) { plural = true; break }
+        i += 1u64
+    }
+    if !plural { return false }
+    for b in val { if !is_digit(b) && b != '.' && b != '^' && b != '~' { return false } }
+    true
+}
+
+/// Fast dependency-free approximation of log2(x) for x in (0, 1].
+priv fn approx_log2_unit(x: f64) -> f64 {
+    let v = x
+    let e: f64 = 0.0
+    while v < 0.5 && e > -20.0 {
+        v = v * 2.0
+        e -= 1.0
+    }
+    // Linearized ln(v)/ln(2) on [0.5, 1.0] via u = (v - 1)/(v + 1)
+    let u = (v - 1.0) / (v + 1.0)
+    let u2 = u * u
+    let ln_v = 2.0 * u * (1.0 + u2 / 3.0 + u2 * u2 / 5.0)
+    e + ln_v * 1.44269504
+}
+
+priv fn shannon_entropy(tok: [u8]) -> f64 {
+    let n = tok.len()
+    if n == 0u64 { return 0.0 }
+    let counts: [u32; 256] = [0u32; 256]
+    let i: u64 = 0u64
+    while i < n {
+        let idx = tok[i].to_u64()
+        counts[idx] = counts[idx] + 1u32
+        i += 1u64
+    }
+    let nf = n.to_f64()
+    let h: f64 = 0.0
+    let c: u64 = 0u64
+    while c < 256u64 {
+        let cnt = counts[c]
+        if cnt > 0u32 {
+            let p = cnt.to_f64() / nf
+            h -= p * approx_log2_unit(p)
+        }
+        c += 1u64
+    }
+    h
+}
+
+/// A checksum such as `sha512-...` or `SHA256:...` is public. `i` is where the text after it starts.
+priv fn after_checksum(s: [u8], i: u64) -> bool {
+    if i < 5u64 || (s[i - 1u64] != '-' && s[i - 1u64] != ':' && s[i - 1u64] != '=') { return false }
+    let a = i - 1u64
+    while a > 0u64 && is_digit(s[a - 1u64]) { a -= 1u64 }
+    a >= 3u64 && slice_eq_ci(s, a - 3u64, "SHA")
+}
+
+/// True if a run of letters, digits, `-` and `_` jumps between kinds of characters as only machines write.
+/// Hexadecimal text is left alone unless a word such as `sk_` or `key-` is before it: commits look the same.
+priv fn is_scrambled(v: [u8]) -> bool {
+    if v.len() < 20u64 || v.len() > 400u64 { return false }
+    let up: u64 = 0u64
+    let low: u64 = 0u64
+    let dig: u64 = 0u64
+    let past_f: u64 = 0u64
+    let jumps: u64 = 0u64
+    let last: u8 = 0u8
+    let split = false
+    for b in v {
+        let kind: u8 = if is_digit(b) { 1u8 } else if is_upper(b) { 2u8 } else if is_lower(b) { 3u8 } else { 0u8 }
+        if kind == 0u8 { split = true; continue }
+        if kind == 1u8 { dig += 1u64 } else if kind == 2u8 { up += 1u64 } else { low += 1u64 }
+        if kind != 1u8 && to_upper_ascii(b) > 'F' { past_f += 1u64 }
+        if last != 0u8 && kind != last { jumps += 1u64 }
+        last = kind
+    }
+    if dig < 2u64 || shannon_entropy(v) < 3.5 { return false }
+    if up >= 3u64 && low >= 3u64 { return past_f >= 3u64 && jumps * 4u64 >= v.len() }
+    !split && v.len() >= 24u64 && past_f >= 4u64 && jumps * 3u64 >= v.len()
+}
+
+/// The end of a key such as `sk_1f0c...` or `key-9a2b...`: a word that names a key, then one long run.
+priv fn match_named_run(s: [u8], i: u64) -> Option<u64> {
+    if i > 0u64 && is_alnum(s[i - 1u64]) { return .None }
+    let p = i
+    while p < s.len() && is_alnum(s[p]) && p - i < 8u64 { p += 1u64 }
+    if p >= s.len() || p - i < 2u64 || (s[p] != '_' && s[p] != '-') { return .None }
+    let w = s[i..p]
+    let known = false
+    for k in ["sk", "pk", "rk", "key", "api", "apikey", "secret", "token", "live", "test", "auth", "access"] {
+        if w.len() == k.len() && slice_eq_ci(w, 0u64, k) { known = true }
+    }
+    if !known { return .None }
+    let a = p + 1u64
+    p = a
+    let dig: u64 = 0u64
+    while p < s.len() && is_alnum(s[p]) { if is_digit(s[p]) { dig += 1u64 }; p += 1u64 }
+    if p - a >= 16u64 && dig >= 3u64 && p - a > dig + 2u64 { .Some(p) } else { .None }
+}
+
+/// True if `tok` holds an unbroken run of 20 or more base64 characters that looks random.
+/// Package names, versions and paths break into short runs, so they don't count.
+priv fn is_high_entropy_secret(tok: [u8]) -> bool {
+    let n = tok.len()
+    let a: u64 = 0u64
+    while a < n {
+        let b = a
+        let has_u = false
+        let has_l = false
+        let has_d = false
+        let slashes: u64 = 0u64
+        while b < n && (is_alnum(tok[b]) || tok[b] == '+' || tok[b] == '/' || tok[b] == '=') {
+            if is_upper(tok[b]) { has_u = true }
+            else if is_lower(tok[b]) { has_l = true }
+            else if is_digit(tok[b]) { has_d = true }
+            else if tok[b] == '/' { slashes += 1u64 }
+            b += 1u64
+        }
+        if b - a >= 20u64 && has_u && has_l && has_d && slashes <= 3u64 && shannon_entropy(tok[a..b]) >= 3.8 { return true }
+        a = b + 1u64
+    }
+    false
+}
+
+priv fn parse_octet(bs: [u8], mut pos: u64) -> Option<u64> {
+    let start = pos
+    let v: u64 = 0u64
+    while pos < bs.len() && is_digit(bs[pos]) {
+        v = v * 10u64 + (bs[pos] - '0').to_u64()
+        if v > 255u64 { return .None }
+        pos += 1u64
+    }
+    if pos == start || pos - start > 3u64 { return .None }
+    .Some(v)
+}
+
+priv fn match_ipv4_at(bs: [u8], pos: u64) -> Option<u64> {
+    if pos > 0u64 && (is_digit(bs[pos - 1u64]) || bs[pos - 1u64] == '.') { return .None }
+    let p = pos
+    let .Some(a) = parse_octet(bs, mut p) else { return .None }
+    if p >= bs.len() || bs[p] != '.' { return .None }
+    p += 1u64
+    let .Some(b) = parse_octet(bs, mut p) else { return .None }
+    if p >= bs.len() || bs[p] != '.' { return .None }
+    p += 1u64
+    let .Some(c) = parse_octet(bs, mut p) else { return .None }
+    if p >= bs.len() || bs[p] != '.' { return .None }
+    p += 1u64
+    let .Some(d) = parse_octet(bs, mut p) else { return .None }
+    if p < bs.len() && (is_digit(bs[p]) || bs[p] == '.') { return .None }
+    // Preserve loopback & unspecified
+    if (a == 127u64 && b == 0u64 && c == 0u64 && d == 1u64)
+        || (a == 0u64 && b == 0u64 && c == 0u64 && d == 0u64) {
+        return .None
+    }
+    .Some(p)
+}
+
+/// Finds secrets in `s` and marks their characters. `keys[i]` is the source of byte `s[i]`.
+priv fn scan_text(s: [u8], keys: [u64], opts: ScrubOptions, mut m: Marks) {
+    let n = s.len()
+    if n == 0u64 { return }
+
+    // 1. Custom redaction strings
+    let ci: u64 = 0u64
+    while ci < opts.custom_strings.len() {
+        let needle = opts.custom_strings[ci]
+        let nl = needle.len()
+        if nl > 0u64 && nl <= n {
+            let p: u64 = 0u64
+            while p + nl <= n {
+                if slice_eq_str(s, p, needle) {
+                    mark_span(mut m, s, keys, p, p + nl, "custom")
+                    p += nl
+                } else {
+                    p += 1u64
+                }
+            }
+        }
+        ci += 1u64
+    }
+
+    if opts.scrub_secrets {
+        let i: u64 = 0u64
+        while i < n {
+            let b = s[i]
+            // AWS access keys: (AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}
+            if b == 'A' && i + 20u64 <= n {
+                if slice_eq_str(s, i, "AKIA") || slice_eq_str(s, i, "ASIA")
+                    || slice_eq_str(s, i, "ABIA") || slice_eq_str(s, i, "ACCA") {
+                    let ok = true
+                    let k: u64 = 4u64
+                    while k < 20u64 {
+                        if !is_upper_alnum(s[i + k]) { ok = false; break }
+                        k += 1u64
+                    }
+                    if ok {
+                        mark_span(mut m, s, keys, i, i + 20u64, "aws_key")
+                        i += 20u64
+                        continue
+                    }
+                }
+            }
+            // GitHub tokens: ghp_/gho_/ghu_/ghs_/ghr_ + 36 alnum, or github_pat_ + 20+
+            if b == 'g' {
+                if slice_eq_str(s, i, "ghp_") || slice_eq_str(s, i, "gho_")
+                    || slice_eq_str(s, i, "ghu_") || slice_eq_str(s, i, "ghs_") || slice_eq_str(s, i, "ghr_") {
+                    let p = i + 4u64
+                    while p < n && is_alnum(s[p]) { p += 1u64 }
+                    if p - (i + 4u64) >= 20u64 {
+                        mark_span(mut m, s, keys, i, p, "github_token")
+                        i = p
+                        continue
+                    }
+                } else if slice_eq_str(s, i, "github_pat_") {
+                    let p = i + 11u64
+                    while p < n && (is_alnum(s[p]) || s[p] == '_') { p += 1u64 }
+                    if p - (i + 11u64) >= 20u64 {
+                        mark_span(mut m, s, keys, i, p, "github_token")
+                        i = p
+                        continue
+                    }
+                }
+            }
+            // Stripe keys: (sk|pk|rk)_(live|test)_[A-Za-z0-9]{16,}
+            if (b == 's' || b == 'p' || b == 'r') && i + 24u64 <= n {
+                if slice_eq_str(s, i, "sk_live_") || slice_eq_str(s, i, "sk_test_")
+                    || slice_eq_str(s, i, "pk_live_") || slice_eq_str(s, i, "pk_test_")
+                    || slice_eq_str(s, i, "rk_live_") || slice_eq_str(s, i, "rk_test_") {
+                    let p = i + 8u64
+                    while p < n && is_alnum(s[p]) { p += 1u64 }
+                    if p - (i + 8u64) >= 16u64 {
+                        mark_span(mut m, s, keys, i, p, "stripe_key")
+                        i = p
+                        continue
+                    }
+                }
+            }
+            // JWT: eyJ[b64url]{6,}.eyJ[b64url]{6,}.[b64url]{6,}
+            if b == 'e' && slice_eq_str(s, i, "eyJ") {
+                let p = i + 3u64
+                while p < n && is_b64url(s[p]) { p += 1u64 }
+                let len1 = p - i
+                if len1 >= 9u64 && p + 4u64 < n && s[p] == '.' && slice_eq_str(s, p + 1u64, "eyJ") {
+                    let s2 = p + 1u64
+                    p = s2 + 3u64
+                    while p < n && is_b64url(s[p]) { p += 1u64 }
+                    let len2 = p - s2
+                    if len2 >= 9u64 && p + 1u64 < n && s[p] == '.' {
+                        let s3 = p + 1u64
+                        p = s3
+                        while p < n && is_b64url(s[p]) { p += 1u64 }
+                        if p - s3 >= 6u64 {
+                            mark_span(mut m, s, keys, i, p, "jwt")
+                            i = p
+                            continue
+                        }
+                    }
+                }
+            }
+            // Bearer <token>
+            if (b == 'B' || b == 'b') && slice_eq_ci(s, i, "Bearer ") {
+                let p = i + 7u64
+                while p < n && s[p] == ' ' { p += 1u64 }
+                let vs = p
+                while p < n && is_token_char(s[p]) { p += 1u64 }
+                if p - vs >= 12u64 {
+                    mark_span(mut m, s, keys, vs, p, "bearer")
+                    i = p
+                    continue
+                }
+            }
+            // Keys that say what they are by how they start.
+            if match_shape(s, i) is .Some(end) {
+                mark_span(mut m, s, keys, i, end, "api_key")
+                i = end
+                continue
+            }
+            if match_named_run(s, i) is .Some(end) {
+                mark_span(mut m, s, keys, i, end, "api_key")
+                i = end
+                continue
+            }
+            // Passwords and tokens in addresses
+            if b == ':' && slice_eq_str(s, i, "://") {
+                if match_url_secret(s, i) is .Some(span) {
+                    mark_span(mut m, s, keys, span.0, span.1, "url_password")
+                    i = span.1
+                    continue
+                }
+            }
+            // Authorization: Basic <value>, and other schemes
+            if (b == 'A' || b == 'a') && slice_eq_ci(s, i, "Authorization:") {
+                let p = i + 14u64
+                while p < n && s[p] == ' ' { p += 1u64 }
+                let vs = p
+                while p < n && is_token_char(s[p]) { p += 1u64 }
+                if p + 1u64 < n && s[p] == ' ' && is_token_char(s[p + 1u64]) {
+                    vs = p + 1u64
+                    p = vs
+                    while p < n && is_token_char(s[p]) { p += 1u64 }
+                }
+                if p - vs >= 8u64 {
+                    mark_span(mut m, s, keys, vs, p, "auth_header")
+                    i = p
+                    continue
+                }
+            }
+            // --password value, --api-key value
+            if b == '-' && i + 4u64 < n && s[i + 1u64] == '-' && (i == 0u64 || s[i - 1u64] == ' ') {
+                let p = i + 2u64
+                while p < n && is_ident_char(s[p]) { p += 1u64 }
+                let name = s[i + 2u64..p]
+                if p + 1u64 < n && s[p] == ' ' && key_is_secret_name(name) && !ends_with_ci(name, "file") && !ends_with_ci(name, "stdin") {
+                    let vs = p + 1u64
+                    if s[vs] == '"' || s[vs] == '\'' { vs += 1u64 }
+                    p = vs
+                    while p < n && s[p] != ' ' && s[p] != '"' && s[p] != '\'' { p += 1u64 }
+                    if p > vs && s[vs] != '-' && !is_benign_value(s[vs..p]) && !is_token_count(name, s[vs..p]) {
+                        mark_span(mut m, s, keys, vs, p, "flag_secret")
+                        i = p
+                        continue
+                    }
+                }
+            }
+            // curl -u name:password
+            if b == '-' && slice_eq_str(s, i, "-u ") && i > 0u64 && s[i - 1u64] == ' ' && has_text(s[0u64..i], "curl") {
+                let p = i + 3u64
+                while p < n && s[p] != ':' && s[p] != ' ' { p += 1u64 }
+                let vs = p + 1u64
+                p = vs
+                while p < n && s[p] != ' ' && s[p] != '"' && s[p] != '\'' { p += 1u64 }
+                if vs < p && s[vs - 1u64] == ':' && !is_reference(s[vs..p]) {
+                    mark_span(mut m, s, keys, vs, p, "curl_password")
+                    i = p
+                    continue
+                }
+            }
+            // .env / KEY=value or KEY: value secret assignments
+            if b == '=' || b == ':' {
+                let ks = i
+                while ks > 0u64 && s[ks - 1u64] == ' ' { ks -= 1u64 }
+                // JSON: "password": "value"
+                if ks > 0u64 && (s[ks - 1u64] == '"' || s[ks - 1u64] == '\'') { ks -= 1u64 }
+                let k_end = ks
+                while ks > 0u64 && is_ident_char(s[ks - 1u64]) { ks -= 1u64 }
+                if k_end > ks && key_is_secret_name(s[ks..k_end]) {
+                    let p = i + 1u64
+                    while p < n && (s[p] == ' ' || s[p] == '\t') { p += 1u64 }
+                    let quote: u8 = 0u8
+                    if p < n && (s[p] == '"' || s[p] == '\'') {
+                        quote = s[p]
+                        p += 1u64
+                    }
+                    let vs = p
+                    while p < n {
+                        let ch = s[p]
+                        if quote != 0u8 {
+                            if ch == '\\' && p + 1u64 < n { p += 2u64; continue }
+                            if ch == quote { break }
+                        } else if ch == ' ' || ch == '\t' || ch == ',' || ch == ';' || ch == '"' || ch == '\'' || ch == '}' || ch == ')' {
+                            break
+                        }
+                        p += 1u64
+                    }
+                    if p > vs && !is_benign_value(s[vs..p]) && !is_token_count(s[ks..k_end], s[vs..p]) {
+                        mark_span(mut m, s, keys, vs, p, "env_secret")
+                        i = p
+                        continue
+                    }
+                }
+                // Any other label that names a key or a service, before a value that looks random
+                let p = i + 1u64
+                while p < n && (s[p] == ' ' || s[p] == '"' || s[p] == '\'') { p += 1u64 }
+                let vs = p
+                while p < n && is_token_char(s[p]) { p += 1u64 }
+                while p > vs && s[p - 1u64] == '.' { p -= 1u64 }
+                if p - vs >= 16u64 && is_random_value(s[vs..p]) && label_is_secret(s[(if i > 40u64 { i - 40u64 } else { 0u64 })..i]) {
+                    mark_span(mut m, s, keys, vs, p, "labelled_secret")
+                    i = p
+                    continue
+                }
+            }
+            i += 1u64
+        }
+    }
+
+    if opts.scrub_pii {
+        let i: u64 = 0u64
+        while i < n {
+            // Cookie / Set-Cookie header value
+            if (s[i] == 'C' || s[i] == 'c') && slice_eq_ci(s, i, "Cookie:") {
+                let vs = i + 7u64
+                while vs < n && s[vs] == ' ' { vs += 1u64 }
+                if n > vs + 3u64 {
+                    mark_span(mut m, s, keys, vs, n, "cookie")
+                    break
+                }
+            }
+            if is_digit(s[i]) {
+                if match_ipv4_at(s, i) is .Some(end_ip) {
+                    mark_span(mut m, s, keys, i, end_ip, "ipv4")
+                    i = end_ip
+                    continue
+                }
+            }
+            // Email address: local@domain.tld
+            if s[i] == '@' && i > 0u64 && i + 3u64 < n {
+                let ls = i
+                while ls > 0u64 && (is_alnum(s[ls - 1u64]) || s[ls - 1u64] == '.' || s[ls - 1u64] == '_' || s[ls - 1u64] == '-' || s[ls - 1u64] == '+') {
+                    ls -= 1u64
+                }
+                let de = i + 1u64
+                let saw_dot = false
+                while de < n && (is_alnum(s[de]) || s[de] == '.' || s[de] == '-') {
+                    if s[de] == '.' { saw_dot = true }
+                    de += 1u64
+                }
+                if i > ls && saw_dot && de > i + 4u64 {
+                    mark_span(mut m, s, keys, ls, de, "email")
+                    i = de
+                    continue
+                }
+            }
+            i += 1u64
+        }
+    }
+
+    if opts.scrub_secrets || opts.scrub_high_entropy {
+        let i: u64 = 0u64
+        while i < n {
+            if !is_token_char(s[i]) { i += 1u64; continue }
+            let p = i
+            while p < n && is_token_char(s[p]) { p += 1u64 }
+            if p - i >= 20u64 && !after_checksum(s, i) { scan_random(s, keys, i, p, opts, mut m) }
+            i = p
+        }
+    }
+}
+
+/// Marks what looks random in `s[a..b]`, a run of characters that tokens have.
+priv fn scan_random(s: [u8], keys: [u64], a: u64, b: u64, opts: ScrubOptions, mut m: Marks) {
+    let vs = a
+    // NAME=value: only the value
+    let i = a
+    while i < b { if s[i] == '=' && i + 1u64 < b && s[i + 1u64] != '=' { vs = i + 1u64 }; i += 1u64 }
+    if after_checksum(s, vs) || (vs + 7u64 < b && slice_eq_ci(s, vs, "sha") && is_digit(s[vs + 3u64])) { return }
+    if b - vs >= 24u64 && is_high_entropy_secret(s[vs..b]) {
+        mark_span(mut m, s, keys, vs, b, "random_text")
+        return
+    }
+    i = vs
+    while i < b {
+        let p = i
+        let hex = true
+        while p < b && is_b64url(s[p]) {
+            if !is_digit(s[p]) && !(to_upper_ascii(s[p]) >= 'A' && to_upper_ascii(s[p]) <= 'F') { hex = false }
+            p += 1u64
+        }
+        if p > i && (is_scrambled(s[i..p]) || (opts.scrub_high_entropy && hex && p - i >= 32u64)) {
+            mark_span(mut m, s, keys, i, p, "random_text")
+        }
+        i = p + 1u64
+    }
+}
+
+/// Fragments of known secrets, indexed by their 8-byte windows.
+priv struct Grams {
+    at: Map<u64, Vec<u64>>
+    filter: Vec<bool>
+}
+
+@overflow(wrap)
+priv fn gram_slot(g: u64) -> u64 {
+    (g * 0x9E37_79B9_7F4A_7C15u64) >> 48
+}
+
+@overflow(wrap)
+priv fn gram_push(g: u64, b: u8) -> u64 {
+    (g << 8) | b.to_u64()
+}
+
+priv fn grams_of(m: Marks) -> Grams {
+    let g = Grams { at: Map.new(), filter: Vec.filled<bool>(65536u64, false) }
+    let si: u64 = 0u64
+    while si < m.secrets.len() {
+        let v = m.secrets[si].view_of()
+        let w: u64 = 0u64
+        let i: u64 = 0u64
+        while i < v.len() {
+            w = gram_push(w, v[i])
+            if i >= 7u64 {
+                let list = g.at.lookup(w) ?? []
+                if list.len() < 64u64 { list.push((si << 32) | (i - 7u64)) }
+                g.at.insert(w, move list)
+                g.filter[gram_slot(w)] = true
+            }
+            i += 1u64
+        }
+        si += 1u64
+    }
+    g
+}
+
+/// Marks pieces of secrets already found elsewhere: shells redraw a half-typed key on every keystroke,
+/// and those partial copies match no pattern of their own.
+priv fn scan_fragments(s: [u8], keys: [u64], g: Grams, mut m: Marks) {
+    let n = s.len()
+    if n < 8u64 { return }
+    let w: u64 = 0u64
+    let done: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        w = gram_push(w, s[i])
+        if i >= 7u64 && i >= done && g.filter[gram_slot(w)] {
+            let best_a: u64 = 0u64
+            let best_b: u64 = 0u64
+            if g.at.get_view(w) is .Some(list) {
+                let li: u64 = 0u64
+                while li < list.len() {
+                    let ref = list[li]
+                    li += 1u64
+                    let si = ref >> 32
+                    let pos = ref & 0xFFFF_FFFFu64
+                    let v = m.secrets[si].view_of()
+                    let a = i - 7u64
+                    let va = pos
+                    while a > 0u64 && va > 0u64 && s[a - 1u64] == v[va - 1u64] { a -= 1u64; va -= 1u64 }
+                    let b = i + 1u64
+                    let vb = pos + 8u64
+                    while b < n && vb < v.len() && s[b] == v[vb] { b += 1u64; vb += 1u64 }
+                    // A half-typed secret at the end of a line counts from 8 characters.
+                    let enough = b - a >= m.min_frag[si] || (va == 0u64 && b == n)
+                    if enough && b - a > best_b - best_a { best_a = a; best_b = b }
+                }
+            }
+            if best_b > best_a {
+                mark_span(mut m, s, keys, best_a, best_b, "fragment")
+                done = best_b
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// One line of printed or typed text, without escape sequences.
+priv struct LineBuf {
+    /// Text after backspaces.
+    text: Vec<u8>
+    keys: Vec<u64>
+    /// Every character, deleted ones included.
+    raw: Vec<u8>
+    raw_keys: Vec<u64>
+    gone: Vec<bool>
+    raw_at: Vec<u64>
+    erased: bool
+    /// Escape parser: 0 text, 1 after ESC, 2 CSI, 3 string (OSC, DCS), 4 ESC inside a string, 5 charset.
+    state: u8
+    osc: Vec<u8>
+    osc_keys: Vec<u64>
+    in_pem: bool
+    pem_lines: u64
+    /// Typed at a password prompt, so the whole line is secret.
+    hidden: bool
+}
+
+priv fn linebuf_new() -> LineBuf {
+    LineBuf {
+        text: [], keys: [], raw: [], raw_keys: [], gone: [], raw_at: [], erased: false, state: 0u8,
+        osc: [], osc_keys: [], in_pem: false, pem_lines: 0u64, hidden: false,
+    }
+}
+
+priv fn has_text(s: [u8], lit: str) -> bool {
+    let i: u64 = 0u64
+    while i + lit.len() <= s.len() {
+        if slice_eq_ci(s, i, lit) { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn is_password_prompt(s: [u8]) -> bool {
+    let end = s.len()
+    while end > 0u64 && s[end - 1u64] == ' ' { end -= 1u64 }
+    if end == 0u64 || s[end - 1u64] != ':' { return false }
+    let line = s[(if end > 120u64 { end - 120u64 } else { 0u64 })..end]
+    has_text(line, "password") || has_text(line, "passphrase") || has_text(line, "passwd")
+        || has_text(line, "token") || has_text(line, "secret") || has_text(line, "api key")
+}
+
+priv fn linebuf_flush(mut l: LineBuf, opts: ScrubOptions, find: bool, g: Grams, mut m: Marks) {
+    if l.raw.len() > 0u64 {
+        let tv = l.text.view_of()
+        let tk = l.keys.view_of()
+        if find {
+            scan_text(tv, tk, opts, mut m)
+            if l.erased { scan_text(l.raw.view_of(), l.raw_keys.view_of(), opts, mut m) }
+            if opts.scrub_secrets {
+                if l.hidden { mark_span(mut m, tv, tk, 0u64, tv.len(), "password") }
+                if l.in_pem {
+                    l.pem_lines += 1u64
+                    if has_text(tv, "-----END") || l.pem_lines > 200u64 {
+                        l.in_pem = false
+                    } else {
+                        mark_span(mut m, tv, tk, 0u64, tv.len(), "private_key")
+                    }
+                } else if has_text(tv, "-----BEGIN") && has_text(tv, "PRIVATE KEY-----") && !has_text(tv, "-----END") {
+                    l.in_pem = true
+                    l.pem_lines = 0u64
+                }
+            }
+        } else {
+            scan_fragments(tv, tk, g, mut m)
+            if l.erased { scan_fragments(l.raw.view_of(), l.raw_keys.view_of(), g, mut m) }
+        }
+        if l.erased { fill_erased(l, mut m) }
+    }
+    l.text.clear()
+    l.keys.clear()
+    l.raw.clear()
+    l.raw_keys.clear()
+    l.gone.clear()
+    l.raw_at.clear()
+    l.erased = false
+    l.hidden = false
+}
+
+/// Deleted characters between two redacted ones were part of the secret.
+priv fn fill_erased(l: LineBuf, mut m: Marks) {
+    let n = l.raw.len()
+    let before = false
+    let i: u64 = 0u64
+    while i < n {
+        if !l.gone[i] {
+            before = m.at.contains(l.raw_keys[i])
+            i += 1u64
+            continue
+        }
+        let j = i
+        while j < n && l.gone[j] { j += 1u64 }
+        if before && j < n && m.at.contains(l.raw_keys[j]) {
+            while i < j { mark_key(mut m, l.raw_keys[i], FILL, 1u64); i += 1u64 }
+        }
+        i = j
+    }
+}
+
+priv fn linebuf_osc_flush(mut l: LineBuf, opts: ScrubOptions, find: bool, g: Grams, mut m: Marks) {
+    if find {
+        scan_text(l.osc.view_of(), l.osc_keys.view_of(), opts, mut m)
+    } else {
+        scan_fragments(l.osc.view_of(), l.osc_keys.view_of(), g, mut m)
+    }
+    l.osc.clear()
+    l.osc_keys.clear()
+}
+
+priv fn linebuf_erase(mut l: LineBuf) {
+    // Drop one whole character.
+    while l.text.len() > 0u64 {
+        let last = l.text.len() - 1u64
+        let b = l.text[last]
+        l.gone[l.raw_at[last]] = true
+        l.text.truncate(last)
+        l.keys.truncate(last)
+        l.raw_at.truncate(last)
+        l.erased = true
+        if (b & 0xC0u8) != 0x80u8 { break }
+    }
+}
+
+/// Feeds one event. Unlike the grid, this sees text that scrolled away or was cleared within the event.
+priv fn linebuf_feed(mut l: LineBuf, data: [u8], ev: u64, opts: ScrubOptions, find: bool, g: Grams, mut m: Marks) {
+    let n = data.len()
+    let key: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b = data[i]
+        if (b & 0xC0u8) != 0x80u8 { key = (ev << 32) | i }
+        i += 1u64
+        if l.state == 1u8 {
+            if b == '[' { l.state = 2u8 }
+            else if b == ']' || b == 'P' || b == '_' || b == '^' || b == 'X' { l.state = 3u8 }
+            else if b >= 0x20u8 && b <= 0x2Fu8 { l.state = 5u8 }
+            else {
+                l.state = 0u8
+                if b != '7' && b != '=' && b != '>' { linebuf_flush(mut l, opts, find, g, mut m) }
+            }
+        } else if l.state == 2u8 {
+            if b >= 0x40u8 && b <= 0x7Eu8 {
+                l.state = 0u8
+                // Colors, line erases and mode switches don't move the cursor.
+                if b != 'm' && b != 'K' && b != 'h' && b != 'l' && b != 'q' && b != 'n' && b != 'u' && b != '~' {
+                    linebuf_flush(mut l, opts, find, g, mut m)
+                }
+            }
+        } else if l.state == 3u8 || l.state == 4u8 {
+            if b == 0x07u8 || (l.state == 4u8 && b == '\\') {
+                l.state = 0u8
+                linebuf_osc_flush(mut l, opts, find, g, mut m)
+            } else if b == 0x1Bu8 {
+                l.state = 4u8
+            } else {
+                l.state = 3u8
+                l.osc.push(b)
+                l.osc_keys.push(key)
+                if l.osc.len() >= 65536u64 { linebuf_osc_flush(mut l, opts, find, g, mut m) }
+            }
+        } else if l.state == 5u8 {
+            l.state = 0u8
+        } else if b == 0x1Bu8 {
+            l.state = 1u8
+        } else if b == 0x08u8 || b == 0x7Fu8 {
+            linebuf_erase(mut l)
+        } else if b == 0x07u8 || b == 0x0Eu8 || b == 0x0Fu8 || b == 0u8 {
+            // No effect on the text.
+        } else if b < 0x20u8 && b != '\t' {
+            linebuf_flush(mut l, opts, find, g, mut m)
+        } else {
+            l.raw_at.push(l.raw.len())
+            l.raw.push(b)
+            l.raw_keys.push(key)
+            l.gone.push(false)
+            l.text.push(if b == '\t' { ' ' } else { b })
+            l.keys.push(key)
+            if l.raw.len() >= 65536u64 { linebuf_flush(mut l, opts, find, g, mut m) }
+        }
+    }
+}
+
+/// Scans everything printed and typed as text, in order.
+priv fn scan_streams(cast: CastFile, opts: ScrubOptions, find: bool, g: Grams, mut m: Marks) {
+    let out = linebuf_new()
+    let inp = linebuf_new()
+    let i: u64 = 0u64
+    while i < cast.events.len() {
+        let ev = cast.events[i]
+        if ev.code == "o" {
+            let bs = std.bytes.of_str(ev.data)
+            linebuf_feed(mut out, bs.view_of(), i, opts, find, g, mut m)
+        } else if ev.code == "i" {
+            if !inp.hidden && is_password_prompt(out.text.view_of()) {
+                linebuf_flush(mut inp, opts, find, g, mut m)
+                inp.hidden = true
+            }
+            let bs = std.bytes.of_str(ev.data)
+            linebuf_feed(mut inp, bs.view_of(), i, opts, find, g, mut m)
+        }
+        i += 1u64
+    }
+    linebuf_flush(mut out, opts, find, g, mut m)
+    linebuf_flush(mut inp, opts, find, g, mut m)
+    linebuf_osc_flush(mut out, opts, find, g, mut m)
+}
+
+/// Scans the changed lines of the rendered screen. Rows that wrap are joined, so a secret can cross them.
+priv fn scan_grid(t: VtTerm, opts: ScrubOptions, mut m: Marks) {
+    let rows = t.rows()
+    let cols = t.cols()
+    let r = t.dirty_rows_min
+    while r > 0u64 && t.row_wrapped_at(r - 1u64) { r -= 1u64 }
+    let text: Vec<u8> = Vec.with_capacity<u8>(cols)
+    let keys: Vec<u64> = Vec.with_capacity<u64>(cols)
+    let ch = std.bytes.Bytes.new()
+    while r < rows && r <= t.dirty_rows_max {
+        text.clear()
+        keys.clear()
+        let more = true
+        while more && r < rows {
+            more = t.row_wrapped_at(r)
+            let c: u64 = 0u64
+            while c < cols {
+                let cell = t.cell_at(r, c)
+                let blank = cell.width == WIDTH_EMPTY || cell.cp == 0u32
+                if cell.width == WIDTH_WIDE_TAIL || (blank && more && c + 1u64 == cols) {
+                    c += 1u64
+                    continue
+                }
+                if blank {
+                    text.push(' ')
+                    keys.push(NO_KEY)
+                } else {
+                    let o = t.origin_at(r, c)
+                    let key = if o.byte_hi > o.byte_lo { (o.ev_idx.to_u64() << 32) | o.byte_lo.to_u64() } else { NO_KEY }
+                    if cell.cp < 128u32 {
+                        text.push(cell.cp.to_u8())
+                        keys.push(key)
+                    } else {
+                        ch.clear()
+                        push_utf8_scalar(mut ch, cell.cp)
+                        for b in ch.view_of() { text.push(b); keys.push(key) }
+                    }
+                }
+                c += 1u64
+            }
+            r += 1u64
+        }
+        let end = text.len()
+        while end > 0u64 && text[end - 1u64] == ' ' { end -= 1u64 }
+        scan_text(text.view_of()[0u64..end], keys.view_of()[0u64..end], opts, mut m)
+    }
+}
+
+/// Redacts free text that has no layout to keep: titles, markers, environment values.
+priv fn scrub_text(s: str, opts: ScrubOptions, g: Grams, known: Marks, mut report: ScrubReport) -> str {
+    let bs = std.bytes.of_str(s)
+    let sv = bs.view_of()
+    let keys: Vec<u64> = Vec.with_capacity<u64>(sv.len())
+    let i: u64 = 0u64
+    while i < sv.len() { keys.push(i); i += 1u64 }
+    let m = marks_new()
+    scan_text(sv, keys.view_of(), opts, mut m)
+    m.secrets = known.secrets.clone()
+    m.min_frag = known.min_frag.clone()
+    scan_fragments(sv, keys.view_of(), g, mut m)
+    if m.keys.len() == 0u64 { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(sv.len())
+    let inside = false
+    i = 0u64
+    while i < sv.len() {
+        let mark = m.at.lookup(i)
+        if mark is .Some(v) {
+            if !inside || (v >> 32) == 0u64 { out.push_str(LABEL); report.redactions += 1u64 }
+            inside = true
+        } else if !inside || (sv[i] & 0xC0u8) != 0x80u8 {
+            inside = false
+            out.push_byte(sv[i])
+        }
+        i += 1u64
+    }
+    for k in m.kinds { if !report.kinds.contains(k) { report.kinds.push(k.clone()) } }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Redacts the strings inside a raw JSON value, using each object key as a hint.
+priv fn scrub_json(raw: str, name: str, opts: ScrubOptions, g: Grams, known: Marks, mut report: ScrubReport) -> str {
+    let bs = std.bytes.of_str(raw)
+    let sv = bs.view_of()
+    let out = std.bytes.Bytes.with_capacity(sv.len())
+    let val = std.bytes.Bytes.new()
+    let key = name.clone()
+    let i: u64 = 0u64
+    while i < sv.len() {
+        if sv[i] != '"' {
+            out.push_byte(sv[i])
+            i += 1u64
+            continue
+        }
+        let start = i
+        if !lite_parse_str(sv, mut i, mut val) {
+            out.push_bytes(sv[start..sv.len()])
+            break
+        }
+        let p = i
+        lite_skip_ws(sv, mut p)
+        let text = std.text.from_utf8_lossy(val.view_of())
+        if p < sv.len() && sv[p] == ':' {
+            out.push_bytes(sv[start..i])
+            key = text
+        } else {
+            push_json_str(mut out, scrub_named(key, text, opts, g, known, mut report))
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Redacts a value whose name may say that it's secret, such as an environment variable.
+priv fn scrub_named(name: str, val: str, opts: ScrubOptions, g: Grams, known: Marks, mut report: ScrubReport) -> str {
+    let kb = std.bytes.of_str(name)
+    let vb = std.bytes.of_str(val)
+    if opts.scrub_secrets && key_is_secret_name(kb.view_of()) && !is_benign_value(vb.view_of())
+        && !is_token_count(kb.view_of(), vb.view_of()) {
+        report.redactions += 1u64
+        return LABEL
+    }
+    scrub_text(val, opts, g, known, mut report)
+}
+
+pub fn scrub_cast(cast: CastFile, opts: ScrubOptions) -> (CastFile, ScrubReport) {
+    let report = ScrubReport {}
+    if !opts.scrub_secrets && !opts.scrub_pii && !opts.scrub_high_entropy && opts.custom_strings.len() == 0u64 {
+        return (cast.dup(), report)
+    }
+    if has_key_codes(cast) { return scrub_plain(with_plain_keys(cast), opts) }
+    scrub_plain(cast, opts)
+}
+
+priv fn scrub_plain(cast: CastFile, opts: ScrubOptions) -> (CastFile, ScrubReport) {
+    let report = ScrubReport {}
+    let m = marks_new()
+    for c in opts.custom_strings {
+        let cb = std.bytes.of_str(c)
+        remember_secret(mut m, cb.view_of(), "custom")
+    }
+    let n = cast.events.len()
+
+    // 1. The rendered screen: catches text placed out of order by cursor moves.
+    let term = VtTerm.new_tracked(cast.header.height, cast.header.width)
+    let i: u64 = 0u64
+    while i < n {
+        let ev = cast.events[i]
+        if ev.code == "o" {
+            let bs = std.bytes.of_str(ev.data)
+            vt_feed_tracked(mut term, bs.view_of(), i.to_u32())
+            if term.has_dirty {
+                scan_grid(term, opts, mut m)
+                term.clear_dirty()
+            }
+        } else if ev.code == "r" {
+            if parse_resize_dims(ev.data) is .Some(dims) {
+                term.resize(dims.1, dims.0)
+                term.clear_dirty()
+            }
+        }
+        i += 1u64
+    }
+    // 2. The text as printed and typed. 3. Leftover pieces of whatever 1 and 2 found.
+    scan_streams(cast, opts, true, grams_of(marks_new()), mut m)
+    let g = grams_of(m)
+    if m.secrets.len() > 0u64 { scan_streams(cast, opts, false, g, mut m) }
+
+    m.keys.sort()
+    let events: Vec<CastEvent> = Vec.with_capacity<CastEvent>(n)
+    let kp: u64 = 0u64
+    i = 0u64
+    while i < n {
+        let ev = cast.events[i]
+        if kp < m.keys.len() && (m.keys[kp] >> 32) == i {
+            let bs = std.bytes.of_str(ev.data)
+            let sv = bs.view_of()
+            let buf = std.bytes.Bytes.with_capacity(sv.len() + 16u64)
+            let cursor: u64 = 0u64
+            while kp < m.keys.len() && (m.keys[kp] >> 32) == i {
+                let lo = m.keys[kp] & 0xFFFF_FFFFu64
+                if lo >= cursor && lo < sv.len() {
+                    buf.push_bytes(sv[cursor..lo])
+                    let mark = m.at.lookup(m.keys[kp]) ?? 0u64
+                    if (mark >> 32) == 0u64 { report.redactions += 1u64 }
+                    push_repl(mut buf, mark, vt_char_width(std.text.decode_char(ev.data, lo).c))
+                    cursor = std.num.min(lo + utf8_len(sv[lo]), sv.len())
+                }
+                kp += 1u64
+            }
+            buf.push_bytes(sv[cursor..sv.len()])
+            events.push(CastEvent { t: ev.t, code: ev.code.clone(), data: std.text.from_utf8_lossy(buf.view_of()) })
+        } else if ev.code == "m" {
+            events.push(CastEvent { t: ev.t, code: "m", data: scrub_text(ev.data, opts, g, m, mut report) })
+        } else {
+            events.push(ev.dup())
+        }
+        i += 1u64
+    }
+    for k in m.kinds { if !report.kinds.contains(k) { report.kinds.push(k.clone()) } }
+
+    let header = cast.header.dup()
+    header.title = scrub_text(cast.header.title, opts, g, m, mut report)
+    header.command = scrub_text(cast.header.command, opts, g, m, mut report)
+    header.env = []
+    for e in cast.header.env {
+        header.env.push(KvStr { key: e.key.clone(), value: scrub_named(e.key, e.value, opts, g, m, mut report) })
+    }
+    header.extra = []
+    for x in cast.header.extra {
+        header.extra.push(KvStr { key: x.key.clone(), value: scrub_json(x.value, x.key, opts, g, m, mut report) })
+    }
+    header.term_extra = []
+    for x in cast.header.term_extra {
+        header.term_extra.push(KvStr { key: x.key.clone(), value: scrub_json(x.value, x.key, opts, g, m, mut report) })
+    }
+    (CastFile { header, events }, report)
+}

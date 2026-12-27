@@ -1,0 +1,539 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Bloodcast Studio</title>
+  <link rel="icon" type="image/svg+xml" href="../assets/icon.svg">
+  <style>
+    body { margin: 0; background: #0b0a0b; }
+    .head { display: flex; align-items: center; box-sizing: border-box; max-width: calc(80rem + 2 * clamp(1.1rem, 4vw, 3.5rem)); margin: auto; padding: 1.2rem clamp(1.1rem, 4vw, 3.5rem) 1.6rem; }
+    .head img { display: block; width: 10rem; }
+  </style>
+</head>
+<body>
+  <header class="head"><img src="../assets/logo-dark.svg" alt="bloodcast"></header>
+
+  <!-- The website shows everything between these two lines as its playground. -->
+  <!-- studio -->
+  <style>
+    .studio {
+      --panel: #161416; --line: #2c282b; --ink: #f4f1f2; --soft: #a69ea2; --red: #ff4a60;
+      box-sizing: border-box; display: grid; grid-template-columns: minmax(0, 1fr) 21rem; gap: 1.5rem 2.5rem; width: 100%; max-width: calc(80rem + 2 * clamp(1.1rem, 4vw, 3.5rem)); margin: 0 auto; padding: 0 clamp(1.1rem, 4vw, 3.5rem) 4rem;
+      color: var(--ink); font: 400 1rem/1.5 "Geist Variable", Geist, system-ui, sans-serif; color-scheme: dark; -webkit-font-smoothing: antialiased;
+    }
+    .studio *, .studio *::before { box-sizing: border-box; }
+    .studio blood-cast { display: block; width: 100%; }
+    .studio :is(h2, h3, p) { margin: 0; }
+    .studio h3 { font-size: 1rem; font-weight: 600; letter-spacing: 0; }
+    .studio :is(button, .btn) { appearance: none; min-height: 2.5rem; padding: 0.45rem 0.95rem; border: 0; border-radius: 0.6rem; background: #262225; color: var(--ink); font: inherit; font-size: 0.94rem; font-weight: 500; cursor: pointer; transition: background 0.15s; }
+    .studio :is(button, .btn):hover { background: #363034; }
+    .studio button.primary { background: var(--red); color: #0b0a0b; font-weight: 600; }
+    .studio button.primary:hover { background: #ff7182; }
+    .studio :is(button, input, select, .btn):focus-visible, .studio .btn:focus-within { outline: 2px solid var(--red); outline-offset: 2px; }
+    .studio :is(input[type="text"], select) { width: 100%; min-width: 0; min-height: 2.5rem; padding: 0.4rem 0.75rem; border: 1px solid var(--line); border-radius: 0.6rem; background: #0b0a0b; color: var(--ink); font: inherit; font-size: 0.94rem; }
+    .studio ::placeholder { color: #857d81; }
+
+    .studio .files { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
+    .studio .files .say { margin-right: 0.6rem; color: var(--soft); }
+    .studio .files .right { display: flex; gap: 0.5rem; margin-left: auto; }
+    .studio .files select { width: auto; }
+    .studio .files [aria-pressed="true"] { background: var(--ink); color: #0b0a0b; }
+    .studio .btn { display: inline-flex; align-items: center; }
+    .studio .btn input { position: absolute; opacity: 0; width: 1px; height: 1px; }
+    .studio.drag .show { outline: 2px dashed var(--red); outline-offset: 8px; border-radius: 1.1rem; }
+    .studio #urlBanner { display: none; grid-column: 1 / -1; color: var(--soft); overflow-wrap: anywhere; }
+    .studio #urlBanner.show-url { display: block; }
+
+    .studio .result { display: grid; grid-template-columns: 7rem minmax(0, 1fr); gap: 0.9rem 1rem; margin-top: 1.6rem; align-items: end; }
+    .studio .result p { line-height: 1.25; color: var(--soft); font-size: 0.94rem; }
+    .studio .result b { display: block; color: var(--ink); font-size: 1.35rem; font-weight: 600; font-variant-numeric: tabular-nums; letter-spacing: -0.02em; }
+    .studio .wv { display: flex; align-items: flex-end; gap: 2px; height: 3rem; }
+    .studio .wv i { flex: 0 0 calc((100% - 238px) / 120); min-height: 2px; border-radius: 2px; background: #5a5257; }
+    .studio .wv.new i { background: var(--red); }
+    .studio .did { grid-column: 2; }
+    .studio .did strong { color: var(--ink); font-weight: 600; }
+
+    .studio aside { display: flex; flex-direction: column; gap: 1.7rem; }
+    .studio section { display: grid; gap: 0.7rem; padding: 0; }
+    .studio .presets { display: grid; gap: 1px; margin: 0 -0.75rem; }
+    .studio .presets button { display: grid; grid-template-columns: 5.4rem 1fr; padding: 0.5rem 0.75rem; background: none; text-align: left; }
+    .studio .presets button span { color: var(--soft); font-weight: 400; }
+    .studio .presets button:hover { background: var(--panel); }
+    .studio .presets button.active { background: var(--ink); color: #0b0a0b; }
+    .studio .presets button.active span { color: #4a4347; }
+    .studio .row { display: flex; align-items: center; gap: 0.6rem; font-size: 0.94rem; }
+    .studio .row label { display: flex; flex: 1; align-items: center; gap: 0.6rem; }
+    .studio .row output { font-variant-numeric: tabular-nums; }
+    .studio :is(input[type="range"], input[type="checkbox"]) { accent-color: var(--red); }
+    .studio input[type="checkbox"] { width: 1.1rem; height: 1.1rem; margin: 0; }
+    .studio input[type="range"] { flex: 0 0 8.5rem; width: 8.5rem; }
+    .studio input[type="color"] { flex: none; width: 2.5rem; height: 2.5rem; padding: 0.2rem; border: 1px solid var(--line); border-radius: 0.6rem; background: none; cursor: pointer; }
+    .studio .chips { display: flex; flex-wrap: wrap; gap: 0.4rem; }
+    .studio .chips:empty { display: none; }
+    .studio .chip { display: inline-flex; align-items: center; gap: 0.4rem; padding-left: 0.7rem; border-radius: 0.6rem; background: var(--panel); font-size: 0.9rem; }
+    .studio .dot { width: 0.55rem; height: 0.55rem; border-radius: 50%; }
+    .studio .x { min-height: 2rem; padding: 0 0.6rem; background: none; color: var(--soft); }
+    .studio details { border-top: 1px solid var(--line); padding-top: 1rem; }
+    .studio summary { cursor: pointer; font-weight: 600; }
+    .studio details section { margin-top: 1.1rem; }
+    .studio .ch-list { display: grid; gap: 0.4rem; max-height: 14rem; overflow: auto; }
+    .studio .ch-item { display: flex; align-items: center; gap: 0.3rem; }
+    .studio .ct { min-height: 2rem; min-width: 3.6rem; padding: 0; background: none; color: var(--soft); text-align: left; font-variant-numeric: tabular-nums; }
+    .studio .exports { display: grid; grid-template-columns: 1fr 1fr; gap: 0.5rem; }
+    .studio .wide { grid-column: 1 / -1; min-height: 3rem; }
+    .studio #status { min-height: 1.5em; color: var(--soft); font-size: 0.94rem; }
+    @media (max-width: 62rem) { .studio { grid-template-columns: minmax(0, 1fr); } .studio aside { max-width: 34rem; } }
+    @media (max-width: 40rem) { .studio .files .right { margin-left: 0; } .studio .files .say { flex: 1 1 100%; } .studio .result { grid-template-columns: minmax(0, 1fr); gap: 0.4rem; } .studio .did { grid-column: 1; margin-top: 0.4rem; } .studio .wv { margin-bottom: 0.6rem; gap: 1px; } .studio .wv i { flex-basis: calc((100% - 119px) / 120); } }
+  </style>
+
+  <main class="studio" id="dropzone">
+    <div class="files">
+      <label class="btn">Open a recording<input id="fileInput" type="file" accept=".cast,.json,.txt"></label>
+      <span class="say">or drop it anywhere here. Samples:</span>
+      <button data-sample="./fixtures/ci-failure.cast">A failing build</button>
+      <button data-sample="./fixtures/agent-run.cast">Claude Code</button>
+      <button data-sample="./fixtures/tutorial.cast">First steps</button>
+      <div class="right">
+        <select id="themeSel" aria-label="Colors">
+          <option>pulse</option><option>asciinema</option><option>catppuccin</option><option>dracula</option><option>gruvbox</option><option>monokai</option><option>nord</option><option>seti</option><option>solarized-dark</option><option>solarized-light</option><option>tango</option><option>tokyo-night</option>
+        </select>
+        <button id="chromeBtn" aria-pressed="true">Title</button>
+        <button id="keysBtn" aria-pressed="false">Keys</button>
+      </div>
+    </div>
+    <p id="urlBanner"><span id="urlText"></span></p>
+
+    <div class="show">
+      <blood-cast id="player" theme="auto/pulse" idle-time-limit="0" cols="80" rows="24" chrome no-hash></blood-cast>
+      <div class="result" aria-live="polite">
+        <p><b id="stOld">–</b>as recorded</p><div class="wv" id="wvOld"></div>
+        <p><b id="stNew">–</b>patched</p><div class="wv new" id="wvNew"></div>
+        <p class="did" id="did"></p>
+      </div>
+    </div>
+
+    <aside>
+      <section>
+        <h3>What is it a recording of?</h3>
+        <div class="presets" id="presetBar">
+          <button data-preset="ci">ci <span>Builds and tests</span></button>
+          <button data-preset="agent">agent <span>Coding agents</span></button>
+          <button data-preset="tutorial">tutorial <span>Lessons, step by step</span></button>
+          <button data-preset="incident">incident <span>Fixing an outage</span></button>
+          <button data-preset="sec">sec <span>Security testing</span></button>
+          <button data-preset="demo">demo <span>As short as possible</span></button>
+          <button data-preset="none">none <span>Leave it as it is</span></button>
+        </div>
+      </section>
+
+      <section>
+        <h3>Hide</h3>
+        <div class="row"><label><input id="chkSecrets" type="checkbox"> Keys, tokens and passwords</label></div>
+        <div class="row"><label><input id="chkPii" type="checkbox"> Emails, IP addresses and cookies</label></div>
+        <div class="row"><label><input id="chkEntropy" type="checkbox"> Long codes, even commit hashes</label></div>
+        <div class="row"><input id="redactInput" type="text" placeholder="Your own word" aria-label="Your own word to hide"><button id="addRedactBtn">Hide</button></div>
+        <div id="redactChips" class="chips"></div>
+      </section>
+
+      <section>
+        <h3>Shorten waits</h3>
+        <div class="row"><label for="stasisMs">Longer than <output id="stasisMsVal"></output></label><input id="stasisMs" type="range" min="0" max="5000" step="100"></div>
+        <div class="row"><label for="stasisSpd">Play them at <output id="stasisSpdVal"></output></label><input id="stasisSpd" type="range" min="1" max="25" step="1"></div>
+      </section>
+
+      <details>
+        <summary>Chapters and markers</summary>
+        <section>
+          <div id="chList" class="ch-list"></div>
+          <button id="addChBtn">Add a chapter here</button>
+        </section>
+        <section>
+          <h3>Mark every line that matches</h3>
+          <div class="row"><input id="mkPat" type="text" placeholder="WARN|took \d+s" aria-label="Pattern"><input id="mkColor" type="color" value="#ffb454" aria-label="Marker color"></div>
+          <div class="row"><input id="mkLabel" type="text" placeholder="Label (optional)" aria-label="Marker label"><button id="addMarkerBtn">Mark</button></div>
+          <div id="markerChips" class="chips"></div>
+        </section>
+      </details>
+
+      <section>
+        <div class="exports">
+          <button id="expCastBtn" class="primary wide">Save the recording</button>
+          <button id="expHtmlBtn">Save as HTML</button>
+          <button id="expSvgBtn">Save this frame</button>
+        </div>
+        <p id="status" role="status"></p>
+      </section>
+    </aside>
+  </main>
+
+  <script type="module" src="../dist/blood-cast.min.js"></script>
+  <script>
+  (() => {
+    const td = new TextDecoder();
+    const te = new TextEncoder();
+    const $ = (id) => document.getElementById(id);
+    const player = $('player');
+
+    const PRESET_DEFAULTS = {
+      tutorial: { ms: 1500, spd: 12, sec: false, pii: false, ent: false },
+      ci:       { ms: 800,  spd: 16, sec: true,  pii: false, ent: false },
+      incident: { ms: 2000, spd: 8,  sec: true,  pii: true,  ent: true  },
+      agent:    { ms: 600,  spd: 20, sec: true,  pii: false, ent: false },
+      sec:      { ms: 1500, spd: 10, sec: true,  pii: true,  ent: false },
+      demo:     { ms: 700,  spd: 15, sec: true,  pii: false, ent: false },
+      none:     { ms: 0,    spd: 1,  sec: false, pii: false, ent: false },
+    };
+    const SAMPLE_PRESET = { 'ci-failure': 'ci', 'agent-run': 'agent', tutorial: 'tutorial' };
+
+    let studioEx = null;
+    let studioH = 0n;
+    let curPreset = 'ci';
+    let curManifest = { version: 1, preset: 'ci', chapters: [], markers: [], commands: [], rules: { collapse_stasis_ms: 800, stasis_speed: 16 } };
+    let customRedacts = [];
+    let customMarkers = [];
+    let sourceBytes = null;
+    let lastPatchedBytes = null;
+    let fileLabel = 'bloodcast';
+
+    const setStatus = (m) => { $('status').textContent = m; };
+    const fmt = (s) => (s >= 90 ? `${Math.floor(s / 60)}m ${String(Math.round(s % 60)).padStart(2, '0')}s` : (s || 0).toFixed(1) + ' s');
+    const count = (n, one, many) => `<strong>${n}</strong> ${n === 1 ? one : many}`;
+
+    async function ensureStudioWasm() {
+      if (studioEx) return studioEx;
+      setStatus('Loading the editor…');
+      const res = await fetch('../dist/bloodcast-studio.wasm');
+      if (!res.ok) throw new Error('The editor did not load: ' + res.status);
+      const { instance } = await WebAssembly.instantiate(await res.arrayBuffer(), {});
+      studioEx = instance.exports;
+      if (studioEx.__wasm_call_ctors) studioEx.__wasm_call_ctors();
+      return studioEx;
+    }
+
+    function putBytes(ex, u8) {
+      const p = ex.blood_alloc(u8.length, 16) >>> 0;
+      new Uint8Array(ex.memory.buffer, p, u8.length).set(u8);
+      return p;
+    }
+
+    function readBytes(ex, fn) {
+      const need = Number(fn(0, 0));
+      if (need <= 0) return new Uint8Array(0);
+      const p = ex.blood_alloc(need, 16) >>> 0;
+      fn(p, need);
+      const out = new Uint8Array(ex.memory.buffer, p, need).slice();
+      ex.blood_free(p, need);
+      return out;
+    }
+
+    // The times and sizes of everything printed, from a v1, v2 or v3 file.
+    function printed(u8) {
+      const text = td.decode(u8);
+      const lines = text.split('\n').filter((l) => l && l[0] !== '#');
+      let t = 0;
+      try {
+        const head = JSON.parse(lines[0]);
+        return lines.slice(1).map((l) => JSON.parse(l)).map((e) => { t = head.version === 3 ? t + e[0] : e[0]; return [t, e[1] === 'o' ? e[2].length : 0]; });
+      } catch {
+        return JSON.parse(text).stdout.map((e) => { t += e[0]; return [t, e[1].length]; });
+      }
+    }
+
+    // Both waveforms use the time scale of the original, so a shorter recording is a shorter one.
+    function drawWave(box, u8, scale) {
+      const evs = printed(u8);
+      const end = evs.length ? evs[evs.length - 1][0] : 0;
+      const bins = new Array(Math.max(1, Math.min(120, Math.ceil((end / scale) * 120)))).fill(0);
+      for (const [t, n] of evs) bins[Math.min(bins.length - 1, Math.floor((t / scale) * 120))] += n;
+      const top = Math.log1p(Math.max(...bins)) || 1;
+      box.innerHTML = bins.map((n) => `<i style="height:${Math.round((Math.log1p(n) / top) * 100)}%"></i>`).join('');
+      return end;
+    }
+
+    function showResult(hidden) {
+      const evs = printed(sourceBytes);
+      const scale = (evs.length && evs[evs.length - 1][0]) || 1;
+      $('stOld').textContent = fmt(drawWave($('wvOld'), sourceBytes, scale));
+      $('stNew').textContent = fmt(drawWave($('wvNew'), lastPatchedBytes, scale));
+      const m = curManifest;
+      const did = [
+        hidden === null ? '' : count(hidden, 'secret hidden', 'secrets hidden'),
+        count((m.commands || []).length, 'command', 'commands') + ' found',
+        count((m.markers || []).length, 'marker', 'markers') + ' set',
+        count((m.chapters || []).length, 'chapter', 'chapters'),
+      ];
+      $('did').innerHTML = did.filter(Boolean).join(', ') + '.';
+    }
+
+    // Reads the manifest of a file that Bloodcast has already patched, or null.
+    function savedManifest(u8) {
+      try {
+        const end = u8.indexOf(10);
+        const bc = JSON.parse(td.decode(end < 0 ? u8 : u8.subarray(0, end))).bloodcast;
+        return bc && typeof bc === 'object' ? bc : null;
+      } catch { return null; }
+    }
+
+    // Shows a patched file as it was saved. Choosing a preset or a rule patches it again.
+    async function showSaved(u8, manifest) {
+      curManifest = { version: 1, preset: '', chapters: [], markers: [], commands: [], rules: {}, ...manifest };
+      curPreset = PRESET_DEFAULTS[curManifest.preset] ? curManifest.preset : 'none';
+      setPresetControls(curPreset);
+      lastPatchedBytes = u8;
+      await player.loadBytes(u8);
+      showResult(null);
+      renderChapters();
+      setStatus('This file was patched before and is shown as it was saved. Choose a preset to patch it again.');
+    }
+
+    async function loadCastBytes(u8, label, forcePreset) {
+      const ex = await ensureStudioWasm();
+      if (studioH !== 0n) { ex.bcs_close(studioH); studioH = 0n; }
+      const p = putBytes(ex, u8);
+      studioH = ex.bcs_open(p, u8.length);
+      ex.blood_free(p, u8.length);
+      if (studioH === 0n) { setStatus(`${label} is not a recording that Bloodcast can read.`); return; }
+      sourceBytes = u8;
+      fileLabel = (label || 'bloodcast').replace(/\.cast$/i, '');
+      const saved = forcePreset ? null : savedManifest(u8);
+      if (saved) await showSaved(u8, saved); else await applyPatch();
+    }
+
+    async function applyPatch() {
+      if (!studioEx || studioH === 0n) return;
+      const cfg = {
+        preset: curPreset,
+        collapse_stasis_ms: parseInt($('stasisMs').value, 10) || 0,
+        stasis_speed: parseFloat($('stasisSpd').value) || 1,
+        scrub_secrets: $('chkSecrets').checked,
+        scrub_pii: $('chkPii').checked,
+        scrub_high_entropy: $('chkEntropy').checked,
+        custom_redacts: customRedacts,
+        custom_markers: customMarkers,
+      };
+      const cfgBytes = te.encode(JSON.stringify(cfg));
+      const cp = putBytes(studioEx, cfgBytes);
+      const resRaw = readBytes(studioEx, (p, n) => studioEx.bcs_apply(studioH, cp, cfgBytes.length, p, n));
+      studioEx.blood_free(cp, cfgBytes.length);
+      const res = JSON.parse(td.decode(resRaw));
+      curManifest = res.manifest;
+      lastPatchedBytes = readBytes(studioEx, (p, n) => studioEx.bcs_export_cast(studioH, p, n));
+      await player.loadBytes(lastPatchedBytes);
+      // An error is what people come to see, so show it. Otherwise show the end.
+      const err = (curManifest.markers || []).find((m) => m.kind === 'error');
+      player.seek(err ? err.t + 0.05 : res.newDuration, true);
+      showResult(res.scrubCount);
+      renderChapters();
+      setStatus('');
+    }
+
+    async function syncEditedManifest() {
+      if (!studioEx || studioH === 0n) return;
+      const mb = te.encode(JSON.stringify(curManifest));
+      const mp = putBytes(studioEx, mb);
+      studioEx.bcs_set_manifest(studioH, mp, mb.length);
+      studioEx.blood_free(mp, mb.length);
+      lastPatchedBytes = readBytes(studioEx, (p, n) => studioEx.bcs_export_cast(studioH, p, n));
+      const keepT = player._t || 0;
+      await player.loadBytes(lastPatchedBytes);
+      player.seek(keepT, true);
+      setStatus('Chapters updated.');
+    }
+
+    function closeButton(what, onclick) {
+      const b = document.createElement('button'); b.className = 'x'; b.textContent = '×'; b.setAttribute('aria-label', 'Remove ' + what);
+      b.onclick = onclick;
+      return b;
+    }
+
+    function renderRedacts() {
+      const box = $('redactChips'); box.textContent = '';
+      customRedacts.forEach((s, idx) => {
+        const c = document.createElement('span'); c.className = 'chip';
+        c.append(s, closeButton(s, () => { customRedacts.splice(idx, 1); renderRedacts(); applyPatch(); }));
+        box.appendChild(c);
+      });
+    }
+
+    function renderMarkers() {
+      const box = $('markerChips'); box.textContent = '';
+      customMarkers.forEach((m, idx) => {
+        const c = document.createElement('span'); c.className = 'chip';
+        const d = document.createElement('span'); d.className = 'dot'; d.style.background = m.color;
+        c.append(d, m.pattern, closeButton(m.pattern, () => { customMarkers.splice(idx, 1); renderMarkers(); applyPatch(); }));
+        box.appendChild(c);
+      });
+    }
+
+    function renderChapters() {
+      const list = $('chList'); list.textContent = '';
+      (curManifest.chapters || []).forEach((ch, idx) => {
+        const row = document.createElement('div'); row.className = 'ch-item';
+        const ct = document.createElement('button'); ct.className = 'ct'; ct.textContent = fmt(ch[0]);
+        ct.onclick = () => player.seek(ch[0]);
+        const inp = document.createElement('input'); inp.type = 'text'; inp.value = ch[1]; inp.setAttribute('aria-label', 'Chapter name');
+        inp.onchange = () => { curManifest.chapters[idx][1] = inp.value; syncEditedManifest(); };
+        row.append(ct, inp, closeButton(ch[1], () => { curManifest.chapters.splice(idx, 1); renderChapters(); syncEditedManifest(); }));
+        list.appendChild(row);
+      });
+    }
+
+    const showRules = () => {
+      $('stasisMsVal').textContent = +$('stasisMs').value ? `${(+$('stasisMs').value / 1000).toFixed(1)} s` : '– (off)';
+      $('stasisSpdVal').textContent = $('stasisSpd').value + '×';
+    };
+
+    function setPresetControls(name) {
+      document.querySelectorAll('#presetBar button').forEach((b) => { b.classList.toggle('active', b.dataset.preset === name); b.setAttribute('aria-pressed', b.dataset.preset === name); });
+      const d = PRESET_DEFAULTS[name] || PRESET_DEFAULTS.tutorial;
+      $('stasisMs').value = String(d.ms);
+      $('stasisSpd').value = String(d.spd);
+      showRules();
+      $('chkSecrets').checked = d.sec;
+      $('chkPii').checked = d.pii;
+      $('chkEntropy').checked = d.ent;
+    }
+
+    function selectPreset(name) {
+      curPreset = name;
+      setPresetControls(name);
+      return applyPatch();
+    }
+
+    function downloadBlob(blob, filename) {
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = filename;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    }
+
+    async function gzipToB64(u8) {
+      const cs = new CompressionStream('gzip');
+      const w = cs.writable.getWriter();
+      w.write(u8); w.close();
+      const gz = new Uint8Array(await new Response(cs.readable).arrayBuffer());
+      let bin = '';
+      for (let i = 0; i < gz.length; i += 0x8000) {
+        bin += String.fromCharCode(...gz.subarray(i, i + 0x8000));
+      }
+      return btoa(bin);
+    }
+
+    // Bind UI
+    document.querySelectorAll('#presetBar button').forEach((b) => { b.onclick = () => selectPreset(b.dataset.preset); });
+    $('stasisMs').oninput = $('stasisSpd').oninput = showRules;
+    $('stasisMs').onchange = applyPatch;
+    $('stasisSpd').onchange = applyPatch;
+    ['chkSecrets', 'chkPii', 'chkEntropy'].forEach((id) => { $(id).onchange = applyPatch; });
+    $('addRedactBtn').onclick = () => {
+      const v = $('redactInput').value.trim();
+      if (!v) return;
+      customRedacts.push(v); $('redactInput').value = '';
+      renderRedacts(); applyPatch();
+    };
+    $('redactInput').onkeydown = (e) => { if (e.key === 'Enter') $('addRedactBtn').click(); };
+    $('addMarkerBtn').onclick = () => {
+      const pat = $('mkPat').value.trim();
+      if (!pat) return;
+      customMarkers.push({ pattern: pat, kind: 'custom', label: $('mkLabel').value.trim() || pat, color: $('mkColor').value });
+      $('mkPat').value = ''; $('mkLabel').value = '';
+      renderMarkers(); applyPatch();
+    };
+    $('addChBtn').onclick = () => {
+      const t = Math.round((player._t || 0) * 10) / 10;
+      curManifest.chapters = (curManifest.chapters || []).concat([[t, 'Chapter ' + ((curManifest.chapters || []).length + 1)]]).sort((a, b) => a[0] - b[0]);
+      renderChapters(); syncEditedManifest();
+    };
+    $('themeSel').onchange = () => player.setTheme($('themeSel').value);
+    $('chromeBtn').onclick = () => {
+      const on = !player.hasAttribute('chrome');
+      player.setChrome(on);
+      $('chromeBtn').setAttribute('aria-pressed', on);
+    };
+    $('keysBtn').onclick = () => {
+      const on = !player.hasAttribute('keys');
+      on ? player.setAttribute('keys', '') : player.removeAttribute('keys');
+      $('keysBtn').setAttribute('aria-pressed', on);
+    };
+    const showSample = (b) => document.querySelectorAll('[data-sample]').forEach((x) => x.setAttribute('aria-pressed', x === b));
+    document.querySelectorAll('[data-sample]').forEach((b) => {
+      b.onclick = async () => {
+        const res = await fetch(b.dataset.sample);
+        if (!res.ok) return;
+        const name = b.dataset.sample.split('/').pop();
+        showSample(b);
+        curPreset = SAMPLE_PRESET[name.replace('.cast', '')];
+        setPresetControls(curPreset);
+        await loadCastBytes(new Uint8Array(await res.arrayBuffer()), name);
+      };
+    });
+    const openFile = async (f) => { if (f) { showSample(null); await loadCastBytes(new Uint8Array(await f.arrayBuffer()), f.name); } };
+    const dz = $('dropzone');
+    dz.ondragover = (e) => { e.preventDefault(); dz.classList.add('drag'); };
+    dz.ondragleave = (e) => { if (!dz.contains(e.relatedTarget)) dz.classList.remove('drag'); };
+    dz.ondrop = async (e) => {
+      e.preventDefault(); dz.classList.remove('drag');
+      await openFile(e.dataTransfer && e.dataTransfer.files[0]);
+    };
+    $('fileInput').onchange = (e) => openFile(e.target.files && e.target.files[0]);
+
+    $('expCastBtn').onclick = () => {
+      if (!lastPatchedBytes) return;
+      downloadBlob(new Blob([lastPatchedBytes], { type: 'application/x-ndjson' }), `${fileLabel}-patched.cast`);
+    };
+    $('expSvgBtn').onclick = () => {
+      const svg = player.exportSvg();
+      if (svg) downloadBlob(new Blob([svg], { type: 'image/svg+xml' }), `${fileLabel}-poster.svg`);
+    };
+    $('expHtmlBtn').onclick = async () => {
+      if (!lastPatchedBytes) return;
+      setStatus('Packing the page…');
+      const [jsRes, wasmRes] = await Promise.all([fetch('../dist/blood-cast.min.js'), fetch('../dist/bloodcast.wasm')]);
+      const [jsB64, wasmB64, castB64] = await Promise.all([
+        gzipToB64(new Uint8Array(await jsRes.arrayBuffer())),
+        gzipToB64(new Uint8Array(await wasmRes.arrayBuffer())),
+        gzipToB64(lastPatchedBytes),
+      ]);
+      const th = $('themeSel').value;
+      const ch = player.hasAttribute('chrome') ? ' chrome' : '';
+      const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>${fileLabel.replace(/[&<]/g, (c) => (c === '&' ? '&amp;' : '&lt;'))}</title><style>body{margin:0;min-height:100vh;background:#050506;display:flex;align-items:center;justify-content:center}blood-cast{width:min(1040px,94vw)}</style></head><body><blood-cast id="bc" theme="${th}"${ch}></blood-cast><script>(async()=>{const b=s=>Uint8Array.from(atob(s),c=>c.charCodeAt(0));const g=async s=>{const d=new DecompressionStream('gzip');const w=d.writable.getWriter();w.write(b(s));w.close();return new Uint8Array(await new Response(d.readable).arrayBuffer())};const[j,m,c]=await Promise.all([g("${jsB64}"),g("${wasmB64}"),g("${castB64}")]);(new Function(new TextDecoder().decode(j)))();await document.getElementById('bc').loadBytes(c,m);})();</` + `script></body></html>\n`;
+      downloadBlob(new Blob([html], { type: 'text/html' }), `${fileLabel}-bundle.html`);
+      setStatus(`Saved one file of ${Math.round(html.length / 1000)} KB. It works offline.`);
+    };
+
+    // Boot: ?url=<address of a recording>, or the first sample.
+    (async () => {
+      const sp = new URLSearchParams(location.search);
+      const u = sp.get('url');
+      await customElements.whenDefined('blood-cast');
+      if (sp.get('theme')) { $('themeSel').value = sp.get('theme'); player.setTheme(sp.get('theme')); }
+      if (sp.get('chrome') === '0') { player.setChrome(false); $('chromeBtn').setAttribute('aria-pressed', false); }
+      if (PRESET_DEFAULTS[sp.get('preset')]) curPreset = sp.get('preset');
+      setPresetControls(curPreset);
+      try {
+        if (u) {
+          $('urlBanner').classList.add('show-url');
+          $('urlText').textContent = 'Playing ' + u;
+          const res = await fetch(u);
+          if (!res.ok) throw new Error('HTTP ' + res.status);
+          await loadCastBytes(new Uint8Array(await res.arrayBuffer()), u.split('/').pop() || 'remote.cast', PRESET_DEFAULTS[sp.get('preset')]);
+        } else {
+          const first = document.querySelector('[data-sample]');
+          const res = await fetch(first.dataset.sample);
+          showSample(first);
+          await loadCastBytes(new Uint8Array(await res.arrayBuffer()), 'ci-failure.cast');
+        }
+      } catch (err) {
+        setStatus('This recording did not load: ' + err.message);
+      }
+    })();
+
+    // Expose tiny test handle for verification
+    globalThis.__BLOODCAST_STUDIO__ = { getManifest: () => curManifest, getPatchedBytes: () => lastPatchedBytes, selectPreset, applyPatch };
+  })();
+  </script>
+  <!-- /studio -->
+</body>
+</html>

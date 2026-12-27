@@ -1,0 +1,53 @@
+# Records in real terminal apps on a Mac, with real keys. It takes about 6 minutes, so it runs only when somebody starts it:
+# in the Actions tab, or with `gh workflow run mac.yml --ref <branch>`. Do it before a release.
+# GitHub lets a script press keys on its Macs. The apps take turns, as they share one screen.
+# Kitty is missing: it needs OpenGL, which these Macs do not have. Test it on a real one.
+name: Mac terminals
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  mac:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood
+        run: |
+          curl -fsSLO https://github.com/anomalyco/blood/raw/v0.0.23/tools/install/install.sh
+          sh install.sh --version 0.0.23
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: blood pkg fetch
+      - run: blood build cli --release -o dist/bloodcast
+      - name: Record and play in a simulated terminal
+        run: python3 scripts/test-term.py dist/bloodcast
+      - name: Install the terminals
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+        run: |
+          curl -fsSL -o alacritty.dmg https://github.com/alacritty/alacritty/releases/download/v0.17.0/Alacritty-v0.17.0.dmg
+          curl -fsSL -o wezterm.zip https://github.com/wezterm/wezterm/releases/download/20240203-110809-5046fc22/WezTerm-macos-20240203-110809-5046fc22.zip
+          echo "ad8d7de35fb38e43184776cac6dfee05ca325caa0b6639a06a55e54e4b026620  alacritty.dmg
+          e77388cad55f2e9da95a220a89206a6c58f865874a629b7c3ea3c162f5692224  wezterm.zip" | shasum -a 256 -c
+          brew install --quiet tmux
+          brew install --quiet --cask ghostty iterm2 visual-studio-code
+          hdiutil attach -quiet -nobrowse -mountpoint dmg alacritty.dmg
+          cp -R dmg/Alacritty.app /Applications/
+          unzip -q wezterm.zip -d wezterm
+          cp -R wezterm/*/WezTerm.app /Applications/
+          for app in Ghostty iTerm "Visual Studio Code" Alacritty WezTerm; do xattr -dr com.apple.quarantine "/Applications/$app.app" || true; done
+          # No questions on the first start.
+          defaults write com.googlecode.iterm2 SUEnableAutomaticChecks -bool false
+          defaults write com.googlecode.iterm2 NoSyncOnboardingWindowHasBeenShown34 -bool true
+          defaults write com.googlecode.iterm2 NoSyncPermissionToShowTip -bool false
+          defaults write com.googlecode.iterm2 PromptOnQuit -bool false
+      - run: python3 scripts/test-terminals.py dist/bloodcast pictures terminal iterm2 ghostty alacritty wezterm vscode tmux screen
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pictures-mac
+          path: pictures

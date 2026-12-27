@@ -1,0 +1,189 @@
+/// Spinner and visual-stasis timestamp compressor with monotonic TimeMap remapping.
+namespace core
+
+pub struct TimeMap {
+    pub orig: Vec<f64>
+    pub mapped: Vec<f64>
+}
+
+@derive(Copy)
+pub struct SpeedOptions {
+    pub collapse_stasis_ms: u64 = 1500u64
+    pub stasis_speed: f64 = 12.0
+    pub max_idle_ms: u64 = 0u64
+    pub smooth_typing_ms: u64 = 0u64
+    pub collapse_logs: bool = false
+}
+
+pub fn remap_time(tm: TimeMap, t: f64) -> f64 {
+    let n = tm.orig.len()
+    if n == 0u64 { return t }
+    if t <= tm.orig[0] { return tm.mapped[0] }
+    if t >= tm.orig[n - 1u64] { return tm.mapped[n - 1u64] }
+    let lo: u64 = 0u64
+    let hi = n - 1u64
+    while lo + 1u64 < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if tm.orig[mid] <= t { lo = mid } else { hi = mid }
+    }
+    let dt = tm.orig[hi] - tm.orig[lo]
+    if dt <= 0.0000001 { return tm.mapped[hi] }
+    let frac = (t - tm.orig[lo]) / dt
+    tm.mapped[lo] + frac * (tm.mapped[hi] - tm.mapped[lo])
+}
+
+priv fn has_braille_spinner(s: str) -> bool {
+    let n = s.len()
+    let i: u64 = 0u64
+    while i + 2u64 < n {
+        // Braille patterns U+2800..U+28FF encode as E2 A0..A3 80..BF
+        if s.byte(i) == 0xE2u8 {
+            let b1 = s.byte(i + 1u64)
+            if b1 >= 0xA0u8 && b1 <= 0xA3u8 { return true }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn is_ascii_spinner_frame(s: str) -> bool {
+    let n = s.len()
+    if n == 0u64 || n > 64u64 { return false }
+    let has_overwrite = false
+    let has_spin_char = false
+    let i: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b == '\r' || b == 0x08u8 { has_overwrite = true }
+        if b == '|' || b == '/' || b == '-' || b == '\\' { has_spin_char = true }
+        if b == '\n' { return false }
+        i += 1u64
+    }
+    has_overwrite && has_spin_char
+}
+
+priv fn is_stasis_event(data: str) -> bool {
+    if has_braille_spinner(data) { return true }
+    if is_ascii_spinner_frame(data) { return true }
+    if data.contains("Thinking...") || data.contains("Working...") || data.contains("Downloading ") {
+        return true
+    }
+    // Single-line carriage return progress bar overwrite without newline
+    if data.len() > 0u64 && data.byte(0u64) == '\r' && !data.contains("\n") {
+        return true
+    }
+    if data.contains("\x1b[2K\r") || data.contains("\r\x1b[K") || data.contains("\x1b[G") {
+        if !data.contains("\n") { return true }
+    }
+    false
+}
+
+/// True if `t` is within a second of a pinned moment. `pins` is sorted and `at` only moves forward.
+priv fn near_pin(pins: [f64], mut at: u64, t: f64) -> bool {
+    while at < pins.len() && pins[at] < t - 1.0 { at += 1u64 }
+    at < pins.len() && pins[at] <= t + 1.0
+}
+
+pub fn compress_stasis(cast: CastFile, opts: SpeedOptions) -> (CastFile, TimeMap) {
+    let none: Vec<f64> = []
+    compress_stasis_around(cast, opts, none.view_of())
+}
+
+/// Compresses spinners, pauses and, with `collapse_logs`, steady log output away from `pins`.
+pub fn compress_stasis_around(cast: CastFile, opts: SpeedOptions, pins: [f64]) -> (CastFile, TimeMap) {
+    let n = cast.events.len()
+    let orig: Vec<f64> = Vec.with_capacity<f64>(n + 1u64)
+    let mapped: Vec<f64> = Vec.with_capacity<f64>(n + 1u64)
+    orig.push(0.0)
+    mapped.push(0.0)
+    if n == 0u64 {
+        return (cast.dup(), TimeMap { orig, mapped })
+    }
+    let thresh = opts.collapse_stasis_ms.to_f64() / 1000.0
+    let speed = if opts.stasis_speed > 1.0 { opts.stasis_speed } else { 1.0 }
+    let max_idle = opts.max_idle_ms.to_f64() / 1000.0
+    let smooth_typing = opts.smooth_typing_ms.to_f64() / 1000.0
+
+    // Pre-mark events inside sustained stasis runs (> collapse_stasis_ms)
+    let in_stasis: Vec<bool> = Vec.filled<bool>(n, false)
+    let i: u64 = 0u64
+    while i < n {
+        if cast.events[i].code == "o" && is_stasis_event(cast.events[i].data) {
+            let run_start = i
+            let run_end = i
+            let j = i + 1u64
+            while j < n {
+                let evj = cast.events[j]
+                if evj.code == "o" && (is_stasis_event(evj.data) || (evj.t - cast.events[run_end].t < 0.25 && evj.data.len() <= 4u64)) {
+                    run_end = j
+                    j += 1u64
+                } else {
+                    break
+                }
+            }
+            if cast.events[run_end].t - cast.events[run_start].t >= thresh {
+                let k = run_start
+                while k <= run_end {
+                    in_stasis[k] = true
+                    k += 1u64
+                }
+            }
+            i = run_end + 1u64
+        } else {
+            i += 1u64
+        }
+    }
+
+    if opts.collapse_logs {
+        let at: u64 = 0u64
+        let start: u64 = 0u64
+        i = 0u64
+        while i <= n {
+            let log = i < n && cast.events[i].code == "o" && !near_pin(pins, mut at, cast.events[i].t)
+                && (in_stasis[i] || cast.events[i].data.contains("\n"))
+                && (i == start || cast.events[i].t - cast.events[i - 1u64].t < 0.5)
+            if !log {
+                if i > start && cast.events[i - 1u64].t - cast.events[start].t >= thresh {
+                    // The first event keeps its delay, so the change of speed is smooth.
+                    let k = start + 1u64
+                    while k < i { in_stasis[k] = true; k += 1u64 }
+                }
+                start = i + 1u64
+            }
+            i += 1u64
+        }
+    }
+
+    let new_events: Vec<CastEvent> = Vec.with_capacity<CastEvent>(n)
+    let prev_orig: f64 = 0.0
+    let cur_mapped: f64 = 0.0
+    i = 0u64
+    while i < n {
+        let ev = cast.events[i]
+        let dt = if ev.t > prev_orig { ev.t - prev_orig } else { 0.0 }
+        let ndt = dt
+        if in_stasis[i] && speed > 1.0 {
+            ndt = dt / speed
+        } else if dt > thresh && speed > 1.0 {
+            ndt = thresh + (dt - thresh) / speed
+        }
+        if smooth_typing > 0.0 && ndt > smooth_typing && ndt < 1.5 && ev.data.len() <= 4u64 {
+            ndt = smooth_typing
+        }
+        if max_idle > 0.0 && ndt > max_idle {
+            ndt = max_idle
+        }
+        cur_mapped += ndt
+        prev_orig = ev.t
+        orig.push(ev.t)
+        mapped.push(cur_mapped)
+        new_events.push(CastEvent { t: cur_mapped, code: ev.code.clone(), data: ev.data.clone() })
+        i += 1u64
+    }
+    let header = cast.header.dup()
+    header.bloodcast.rules = BcRules {
+        collapse_stasis_ms: opts.collapse_stasis_ms,
+        stasis_speed: speed,
+    }
+    (CastFile { header, events: new_events }, TimeMap { orig, mapped })
+}

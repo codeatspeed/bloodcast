@@ -1,0 +1,164 @@
+/// Adaptive keyframer and sub-millisecond random-access VT replay engine.
+namespace core
+
+pub struct Keyframe {
+    pub event_idx: u64
+    pub t: f64
+    pub term: VtTerm
+}
+
+pub struct IndexedLine {
+    pub t: f64
+    pub row: u64
+    pub text: str
+}
+
+pub struct ReplayIndex {
+    pub width: u64
+    pub height: u64
+    pub duration: f64
+    pub keyframes: Vec<Keyframe>
+    pub lines: Vec<IndexedLine>
+}
+
+priv fn push_line(mut lines: Vec<IndexedLine>, t: f64, row: u64, text: [u8]) {
+    lines.push(IndexedLine { t, row, text: std.text.from_utf8_lossy(text) })
+}
+
+pub fn build_index(cast: CastFile) -> ReplayIndex {
+    let n = cast.events.len()
+    let duration = cast_duration(cast)
+    let event_stride = if n / 320u64 > 256u64 { n / 320u64 } else { 256u64 }
+    let time_stride = if duration / 320.0 > 2.0 { duration / 320.0 } else { 2.0 }
+    let term = VtTerm.new(cast.header.height, cast.header.width)
+    let keyframes: Vec<Keyframe> = []
+    let lines: Vec<IndexedLine> = []
+    let lt = LineTracker.new()
+    let open_seen: u64 = 0u64
+    // Snapshot initial frame at t=0, event_idx=0
+    keyframes.push(Keyframe { event_idx: 0u64, t: 0.0, term: VtTerm.clone_term(term) })
+    let last_t: f64 = 0.0
+    let ev_since: u64 = 0u64
+    let last_cleared: u64 = term.cleared_count
+    let i: u64 = 0u64
+    while i < n {
+        let ev = cast.events[i]
+        let is_resize = false
+        if ev.code == "o" {
+            term.feed_str(ev.data)
+        } else if ev.code == "r" {
+            if parse_resize_dims(ev.data) is .Some(dims) {
+                term.resize(dims.1, dims.0)
+                is_resize = true
+            }
+        }
+        let bs = std.bytes.of_str(ev.data)
+        lt.advance(mut term, bs.view_of(), i + 1u64, ev.t)
+        for ln in lt.out { push_line(mut lines, ln.t, ln.row, ln.text.view_of()) }
+        ev_since += 1u64
+        let next_idx = i + 1u64
+        let need_kf = is_resize
+            || term.cleared_count != last_cleared
+            || (ev.t - last_t >= time_stride)
+            || (ev_since >= event_stride)
+            || (next_idx == n)
+        if need_kf {
+            keyframes.push(Keyframe { event_idx: next_idx, t: ev.t, term: VtTerm.clone_term(term) })
+            if lt.open.len() > 0u64 && lt.open_ev != open_seen {
+                push_line(mut lines, lt.open_t, lt.open_row, lt.open.view_of())
+                open_seen = lt.open_ev
+            }
+            last_t = ev.t
+            ev_since = 0u64
+            last_cleared = term.cleared_count
+        }
+        i = next_idx
+    }
+    ReplayIndex {
+        width: cast.header.width,
+        height: cast.header.height,
+        duration,
+        keyframes,
+        lines,
+    }
+}
+
+priv fn find_kf_for_time(kfs: [Keyframe], target_t: f64) -> u64 {
+    let n = kfs.len()
+    if n == 0u64 { return 0u64 }
+    let lo: u64 = 0u64
+    let hi = n - 1u64
+    while lo < hi {
+        let mid = lo + (hi - lo + 1u64) / 2u64
+        if kfs[mid].t <= target_t {
+            lo = mid
+        } else {
+            hi = mid - 1u64
+        }
+    }
+    lo
+}
+
+priv fn find_kf_for_event(kfs: [Keyframe], target_ev: u64) -> u64 {
+    let n = kfs.len()
+    if n == 0u64 { return 0u64 }
+    let lo: u64 = 0u64
+    let hi = n - 1u64
+    while lo < hi {
+        let mid = lo + (hi - lo + 1u64) / 2u64
+        if kfs[mid].event_idx <= target_ev {
+            lo = mid
+        } else {
+            hi = mid - 1u64
+        }
+    }
+    lo
+}
+
+/// Seeks to `target_t` and returns the reconstructed terminal plus the last applied event count.
+pub fn seek_to_time(cast: CastFile, idx: ReplayIndex, target_t: f64) -> (VtTerm, u64) {
+    if idx.keyframes.len() == 0u64 {
+        return (VtTerm.new(cast.header.height, cast.header.width), 0u64)
+    }
+    let kf_i = find_kf_for_time(idx.keyframes.view_of(), target_t)
+    let kf = idx.keyframes[kf_i]
+    let term = VtTerm.clone_term(kf.term)
+    let ev_i = kf.event_idx
+    let n = cast.events.len()
+    while ev_i < n && cast.events[ev_i].t <= target_t {
+        let ev = cast.events[ev_i]
+        if ev.code == "o" {
+            term.feed_str(ev.data)
+        } else if ev.code == "r" {
+            if parse_resize_dims(ev.data) is .Some(dims) {
+                term.resize(dims.1, dims.0)
+            }
+        }
+        ev_i += 1u64
+    }
+    (term, ev_i)
+}
+
+/// Seeks to exact event count `target_ev` (0 = empty start, `events.len()` = end).
+pub fn seek_to_event(cast: CastFile, idx: ReplayIndex, target_ev: u64) -> VtTerm {
+    if idx.keyframes.len() == 0u64 {
+        return VtTerm.new(cast.header.height, cast.header.width)
+    }
+    let cap = if target_ev < cast.events.len() { target_ev } else { cast.events.len() }
+    let kf_i = find_kf_for_event(idx.keyframes.view_of(), cap)
+    let kf = idx.keyframes[kf_i]
+    let term = VtTerm.clone_term(kf.term)
+    let ev_i = kf.event_idx
+    while ev_i < cap {
+        let ev = cast.events[ev_i]
+        if ev.code == "o" {
+            term.feed_str(ev.data)
+        } else if ev.code == "r" {
+            if parse_resize_dims(ev.data) is .Some(dims) {
+                term.resize(dims.1, dims.0)
+            }
+        }
+        ev_i += 1u64
+    }
+    term
+}

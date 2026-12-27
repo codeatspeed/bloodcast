@@ -1,0 +1,15 @@
+---
+// What each player costs to download. Ours is measured from the files of this website at every build.
+import sizes from "../data/sizes.json";
+const rows = [["bloodcast", sizes.gzip, true], ["asciinema-player 3.19.0", 89691, false]] as const;
+const most = Math.max(...rows.map((r) => r[1]));
+---
+<ul class="bars">
+  {rows.map(([name, bytes, us]) => <li class={us ? "us" : undefined}><span>{name}</span><b>{(bytes / 1000).toFixed(1)} KB</b><i style={`width:${((bytes / most) * 100).toFixed(1)}%`} /></li>)}
+</ul>
+<p class="note">Scripts, styles and WebAssembly, compressed with <code>gzip -9</code>. Shorter is better.</p>
+
+<style>
+  ul { margin-top: 2.8rem; }
+  p { margin-top: 1.2rem; }
+</style>

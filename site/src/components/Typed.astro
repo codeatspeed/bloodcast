@@ -1,0 +1,52 @@
+---
+// The events of a recording next to the screen they add up to, before and after patching.
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+const read = (name: string) => readFileSync(join(process.cwd(), `public/casts/${name}.cast`), "utf8").trimEnd().split("\n").slice(1, 68).map((l) => JSON.parse(l)[2] as string);
+const raw = read("demo-raw"), first = 2, last = raw.findIndex((d) => d.includes("\r")) + 1;
+const base = import.meta.env.BASE_URL.replace(/\/?$/, "/");
+---
+<section class="wrap" id="typed" data-events={JSON.stringify(raw.slice(0, last))}>
+  <div class="slide"><label for="at">Events played</label><input id="at" type="range" min={first} max={last} value={last - 9} /><output for="at"></output></div>
+  <div class="cells">
+    <div><h3>In the file</h3><ol aria-label="Events"></ol></div>
+    <div>
+      <h3>On the screen</h3>
+      <div class="line"><blood-cast src={`${base}casts/demo-raw.cast`} no-hash controls="false" cols="72" rows="18"></blood-cast></div>
+      <h3>After <code>--scrub</code></h3>
+      <div class="line"><blood-cast src={`${base}casts/demo.cast`} no-hash controls="false" cols="72" rows="18"></blood-cast></div>
+    </div>
+  </div>
+  <p class="note">The key is invented. Both screens are the real player with the real files.</p>
+</section>
+
+<style>
+  .slide { display: grid; grid-template-columns: auto minmax(0, 1fr) 6rem; align-items: center; gap: 1.2rem; font-weight: 500; }
+  input { width: 100%; height: 2rem; accent-color: var(--red); cursor: grab; }
+  output { text-align: right; font-variant-numeric: tabular-nums; }
+  .cells { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 5fr); gap: 1.6rem 2.5rem; margin: 1.6rem 0 1rem; }
+  h3 { margin-bottom: 0.7rem; }
+  h3:not(:first-child) { margin-top: 1.5rem; }
+  ol { margin: 0; padding: 0; list-style: none; font: 0.95rem/1.9 var(--mono); }
+  ol :global(li) { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--soft); }
+  ol :global(li:last-child) { color: var(--red); font-weight: 600; }
+  /* Only the first lines of the screen have something on them. */
+  blood-cast { height: 7.2rem; overflow: hidden; border-radius: 1.1rem; background: #111113; outline: 1px solid #2a2a2d; outline-offset: -1px; }
+  @media (max-width: 56rem) { .cells { grid-template-columns: minmax(0, 1fr); } .slide { grid-template-columns: 1fr auto; } .slide input { grid-row: 2; grid-column: 1 / -1; } }
+  /* On a phone the line would be too small to read, so it scrolls. */
+  @media (max-width: 40rem) { .line { overflow-x: auto; border-radius: 1.1rem; } .line blood-cast { width: 42rem; height: 5.4rem; } }
+</style>
+
+<script>
+  const at = document.querySelector<HTMLElement>("#typed")!, events: string[] = JSON.parse(at.dataset.events!);
+  const input = at.querySelector("input")!, list = at.querySelector("ol")!, players = [...at.querySelectorAll<HTMLElement & { seekEvent(i: number): void }>("blood-cast")];
+  const show = () => {
+    const n = +input.value;
+    list.replaceChildren(...events.slice(Math.max(0, n - 9), n).map((data) => Object.assign(document.createElement("li"), { textContent: `["o", ${JSON.stringify(data)}]` })));
+    at.querySelector("output")!.textContent = `${n} of ${events.length}`;
+    players.forEach((p) => p.seekEvent(n));
+  };
+  input.addEventListener("input", show);
+  players.forEach((p) => p.addEventListener("bloodcast-ready", show));
+  show();
+</script>

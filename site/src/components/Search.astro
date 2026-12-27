@@ -1,0 +1,75 @@
+---
+// Searches a real recording with the real player, and shows how long that took in this browser.
+const base = import.meta.env.BASE_URL.replace(/\/?$/, "/");
+const words = ["passed", "gzip", "wasm", "budget"];
+---
+<section class="wrap" id="search">
+  <div class="top2">
+    <h2>Find it, then watch it</h2>
+    <p class="say">Search everything that was on the screen, and go straight to that moment. This one is bloodcast building and testing itself.</p>
+  </div>
+  <div class="find">
+    <div class="left">
+      <input type="search" value={words[0]} aria-label="Search the recording" autocomplete="off" spellcheck="false" />
+      <div class="words">{words.map((w) => <button type="button">{w}</button>)}</div>
+      <p class="took" aria-live="polite">&nbsp;</p>
+      <ol></ol>
+    </div>
+    <blood-cast src={`${base}casts/release.cast`} no-hash cols="84" rows="24"></blood-cast>
+  </div>
+</section>
+
+<style>
+  .find { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 5fr); gap: 1.6rem 2.5rem; margin-top: 2.6rem; }
+  input { width: 100%; height: 3.4rem; padding: 0 1.1rem; border: 1px solid var(--line); border-radius: 0.9rem; background: var(--panel); font-size: 1.15rem; }
+  input:focus-visible { outline-offset: 0; border-radius: 0.9rem; }
+  .words { display: flex; flex-wrap: wrap; gap: 0.2rem 1rem; margin-top: 0.7rem; }
+  .words button { padding: 0.3rem 0; border: 0; background: none; color: var(--soft); text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 0.25em; cursor: pointer; }
+  .words button:hover { color: var(--ink); }
+  .took { margin-top: 1rem; color: var(--soft); font-size: 0.95rem; }
+  .took :global(b) { color: var(--red); font-weight: 600; font-variant-numeric: tabular-nums; }
+  ol { margin: 0.5rem -0.8rem 0; padding: 0; list-style: none; }
+  ol :global(button) { display: grid; grid-template-columns: 2.6rem minmax(0, 1fr); align-items: baseline; width: 100%; padding: 0.5rem 0.8rem; border: 0; border-radius: 0.6rem; background: none; text-align: left; cursor: pointer; }
+  ol :global(button:hover) { background: var(--panel); }
+  ol :global(button[aria-current="true"]) { background: #262125; }
+  ol :global(span) { color: var(--soft); font-variant-numeric: tabular-nums; }
+  ol :global(code) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  @media (max-width: 60rem) { .find { grid-template-columns: minmax(0, 1fr); } }
+</style>
+
+<script>
+  interface Hit { t: number; ev: number; row: number; snippet: string }
+  const at = document.querySelector<HTMLElement>("#search")!;
+  // `_jumpHit` marks the row as the player's own search does.
+  const player = at.querySelector<HTMLElement & { search(q: string, n?: number): Hit[]; seek(t: number): void; seekEvent(i: number): void }>("blood-cast")!;
+  const input = at.querySelector("input")!, list = at.querySelector("ol")!, took = at.querySelector(".took")!;
+  const find = () => {
+    const query = input.value.trim();
+    list.textContent = "";
+    if (!query) { took.textContent = "Type a word."; return; }
+    // One search is too short for a browser's clock, so time fifty.
+    const start = performance.now();
+    let hits: Hit[] = [];
+    for (let i = 0; i < 50; i++) hits = player.search(query, 7);
+    const each = (performance.now() - start) / 50;
+    took.innerHTML = hits.length ? `Found in <b>${each < 0.01 ? "under 0.01" : each.toFixed(2)} ms</b> in your browser` : "It was never on the screen.";
+    const buttons = hits.map((hit) => {
+      const button = document.createElement("button"), time = document.createElement("span"), text = document.createElement("code");
+      time.textContent = `${Math.floor(hit.t / 60)}:${String(Math.floor(hit.t % 60)).padStart(2, "0")}`;
+      text.textContent = hit.snippet.trim().replace(/\s{2,}/g, "  ");
+      button.append(time, text);
+      button.addEventListener("click", () => go(hit, button));
+      list.appendChild(document.createElement("li")).append(button);
+      return button;
+    });
+    const go = (hit: Hit, button: HTMLButtonElement) => {
+      buttons.forEach((b) => b.setAttribute("aria-current", String(b === button)));
+      player.seek(hit.t);
+      player.seekEvent(hit.ev);
+    };
+    if (hits[0]) go(hits[0], buttons[0]);
+  };
+  player.addEventListener("bloodcast-ready", find);
+  input.addEventListener("input", find);
+  at.querySelectorAll<HTMLButtonElement>(".words button").forEach((b) => b.addEventListener("click", () => { input.value = b.textContent!; find(); }));
+</script>

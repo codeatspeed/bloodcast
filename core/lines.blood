@@ -1,0 +1,88 @@
+/// Follows the screen event by event and reports each line once it is finished: when the cursor
+/// leaves it, or when it is drawn away from the cursor. A line still being typed isn't reported.
+namespace core
+
+pub struct RowLine {
+    /// Events applied, time and screen row at which this text is visible.
+    pub ev: u64
+    pub t: f64
+    pub row: u64
+    /// Row after the current event, for reading neighbouring rows. `NO_ROW` if it has scrolled away.
+    pub now: u64
+    pub text: Vec<u8>
+}
+
+pub const NO_ROW: u64 = 0xFFFF_FFFFu64
+
+pub struct LineTracker {
+    pub out: Vec<RowLine>
+    /// The cursor's line, not finished yet.
+    pub open: Vec<u8>
+    pub open_row: u64 = 0u64
+    pub open_ev: u64 = 0u64
+    pub open_t: f64 = 0.0
+    priv prev: Vec<Vec<u8>>
+}
+
+pub fn LineTracker.new() -> LineTracker {
+    LineTracker { out: [], open: [], prev: [] }
+}
+
+/// Call after each output or resize event. Clears `out` first, and the terminal's dirty rows after.
+pub fn LineTracker.advance(mut k: LineTracker, mut term: VtTerm, data: [u8], ev: u64, t: f64) {
+    k.out.clear()
+    if !term.has_dirty { return }
+    let rows = term.rows()
+    let cur = term.cursor_row()
+    while k.prev.len() < rows { k.prev.push([]) }
+    let breaks: u64 = 0u64
+    for b in data { if b == '\n' { breaks += 1u64 } }
+
+    let taken = NO_ROW
+    if k.open.len() > 0u64 && (breaks > 0u64 || cur != k.open_row) {
+        // The line may have scrolled up or gained its last characters in this event.
+        let now = NO_ROW
+        let text: Vec<u8> = []
+        let r = if breaks > 0u64 { cur } else { k.open_row }
+        let left = if breaks > 0u64 { breaks + 1u64 } else { 1u64 }
+        while left > 0u64 && r < rows {
+            let have = term.row_bytes(r)
+            if have.len() >= k.open.len() && same_bytes(have.view_of()[0u64..k.open.len()], k.open.view_of()) {
+                now = r
+                text = move have
+                break
+            }
+            if r == 0u64 { break }
+            r -= 1u64
+            left -= 1u64
+        }
+        if now != NO_ROW && now != cur && text.len() > k.open.len() {
+            k.out.push(RowLine { ev, t, row: now, now, text: text.clone() })
+        } else if now != cur {
+            k.out.push(RowLine { ev: k.open_ev, t: k.open_t, row: k.open_row, now, text: k.open.clone() })
+        }
+        if now != NO_ROW && now != cur {
+            taken = now
+            k.prev[now] = move text
+        }
+    }
+    let r = term.dirty_rows_min
+    while r <= term.dirty_rows_max && r < rows {
+        if r != cur && r != taken {
+            let text = term.row_bytes(r)
+            if !same_bytes(text.view_of(), k.prev[r].view_of()) {
+                if text.len() > 0u64 { k.out.push(RowLine { ev, t, row: r, now: r, text: text.clone() }) }
+                k.prev[r] = move text
+            }
+        }
+        r += 1u64
+    }
+    let line = term.row_bytes(cur)
+    if cur != k.open_row || !same_bytes(line.view_of(), k.open.view_of()) {
+        k.open = move line
+        k.open_row = cur
+        k.open_ev = ev
+        k.open_t = t
+    }
+    term.clear_dirty()
+}

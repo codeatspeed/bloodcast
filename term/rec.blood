@@ -1,0 +1,360 @@
+/// `bloodcast rec`: runs a shell or a command in a terminal of its own and writes down what it prints.
+/// Every event goes to the file at once, so a crash loses nothing.
+namespace bloodcast.term
+
+priv const PAUSE_KEY: u8 = 0x1cu8
+
+priv struct RecOptions {
+    path: str = ""
+    command: str = ""
+    title: str = ""
+    env: str = "SHELL"
+    version: u64 = 3u64
+    idle: f64 = 0.0
+    cols: u64 = 0u64
+    rows: u64 = 0u64
+    input: bool = false
+    append: bool = false
+    overwrite: bool = false
+    headless: bool = false
+    pass_status: bool = false
+    quiet: bool = false
+    preset: str = ""
+    scrub: bool = false
+    redact: Vec<str> = []
+}
+
+priv fn rec_usage() -> str {
+    "usage: bloodcast rec <out.cast> [-c COMMAND] [-t TITLE] [-i SECONDS] [-I] [-a | --overwrite] [-f v2|v3] [--window-size COLSxROWS] [--capture-env A,B] [--headless] [--return] [-q] [--scrub] [--redact STR]... [--preset NAME]"
+}
+
+/// `80x24`, `80x` or `x24`. A missing side is 0.
+pub fn parse_window_size(s: str) -> Option<(u64, u64)> {
+    let side: u64 = 0u64
+    let v: [u64; 2] = [0u64, 0u64]
+    let digits = 0u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 'x' && side == 0u64 {
+            side = 1u64
+        } else if b >= '0' && b <= '9' {
+            v[side] = v[side] * 10u64 + (b - '0').to_u64()
+            if v[side] > 10000u64 { return .None }
+            digits += 1u64
+        } else {
+            return .None
+        }
+        i += 1u64
+    }
+    if side == 0u64 || digits == 0u64 { return .None }
+    .Some((v[0], v[1]))
+}
+
+/// How many bytes at the end of `b` are the start of a character that has not fully arrived.
+pub fn cut_char(b: [u8]) -> u64 {
+    let back: u64 = 1u64
+    while back <= 3u64 && back <= b.len() {
+        let c = b[b.len() - back]
+        if c >= 0xc0u8 {
+            let need = if c >= 0xf0u8 { 4u64 } else if c >= 0xe0u8 { 3u64 } else { 2u64 }
+            return if need > back { back } else { 0u64 }
+        }
+        if c < 0x80u8 { return 0u64 }
+        back += 1u64
+    }
+    0u64
+}
+
+priv fn parse_rec(args: [str]) -> Option<RecOptions> {
+    let o = RecOptions {}
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        let more = i + 1u64 < args.len()
+        i += 1u64
+        if a == "-I" || a == "--capture-input" { o.input = true; continue }
+        if a == "-a" || a == "--append" { o.append = true; continue }
+        if a == "--overwrite" { o.overwrite = true; continue }
+        if a == "--headless" { o.headless = true; continue }
+        if a == "--return" { o.pass_status = true; continue }
+        if a == "-q" || a == "--quiet" { o.quiet = true; continue }
+        if a == "--scrub" { o.scrub = true; continue }
+        if !a.starts_with("-") {
+            if o.path.len() > 0u64 { return .None }
+            o.path = a.clone()
+            continue
+        }
+        if !more { return .None }
+        let v = args[i]
+        i += 1u64
+        if a == "-c" || a == "--command" { o.command = v.clone() }
+        else if a == "-t" || a == "--title" { o.title = v.clone() }
+        else if a == "--capture-env" { o.env = v.clone() }
+        else if a == "--preset" && core.is_preset(v) { o.preset = v.clone() }
+        else if a == "--redact" { o.redact.push(v.clone()) }
+        else if a == "-i" || a == "--idle-time-limit" {
+            let b = std.bytes.of_str(v)
+            let .Some(n) = core.parse_f64_fast(b.view_of()) else { return .None }
+            if n <= 0.0 { return .None }
+            o.idle = n
+        } else if a == "--window-size" {
+            let .Some((c, r)) = parse_window_size(v) else { return .None }
+            o.cols = c
+            o.rows = r
+        } else if a == "-f" || a == "--output-format" {
+            if v == "v2" || v == "asciicast-v2" { o.version = 2u64 }
+            else if v == "v3" || v == "asciicast-v3" { o.version = 3u64 }
+            else { return .None }
+        } else { return .None }
+    }
+    if o.path.len() == 0u64 || (o.append && o.overwrite) { return .None }
+    .Some(o)
+}
+
+/// The open file and the clock of the recording. Paused time does not count.
+priv struct Tape {
+    fd: i32
+    v3: bool
+    /// Where the recording being added to ended.
+    base_us: u64
+    last_us: u64
+    start_ns: u64
+    paused_ns: u64
+    paused_at: u64 = 0u64
+    paused: bool = false
+    failed: bool = false
+}
+
+priv fn write_down(mut k: Tape, code: str, data: str) needs { std.os.Libc } {
+    if k.paused || k.failed { return }
+    let us = k.base_us + (std.perf.now_ns() - k.start_ns - k.paused_ns) / 1000u64
+    if us < k.last_us { us = k.last_us }
+    let t = if k.v3 { us - k.last_us } else { us }
+    let line = std.bytes.Bytes.with_capacity(data.len() + 40u64)
+    core.push_event(mut line, t.to_f64() / 1000000.0, code, data)
+    k.last_us = us
+    if !put(k.fd, line.view_of()) { k.failed = true }
+}
+
+/// Writes down all complete characters and keeps the start of an incomplete one.
+priv fn flush_text(mut k: Tape, code: str, mut held: std.bytes.Bytes, all: bool) needs { std.os.Libc } {
+    let n = held.len() - (if all { 0u64 } else { cut_char(held.view_of()) })
+    if n == 0u64 { return }
+    let text = std.text.from_utf8_lossy(held.view_of()[0..n])
+    write_down(mut k, code, text)
+    let rest = std.bytes.Bytes.new()
+    rest.push_bytes(held.view_of()[n..held.len()])
+    held = rest
+}
+
+priv fn is_pause(typed: [u8]) -> bool {
+    let held: Vec<u8> = []
+    let k = plain_keys(mut held, typed)
+    k.len() == 1u64 && k[0] == PAUSE_KEY
+}
+
+priv fn toggle_pause(mut k: Tape) {
+    let now = std.perf.now_ns()
+    if k.paused { k.paused_ns += now - k.paused_at } else { k.paused_at = now }
+    k.paused = !k.paused
+}
+
+priv fn env_of(name: str) -> str needs { std.sys.Env } {
+    std.os.env(name) catch { std.NotFound => "" }
+}
+
+priv fn new_header(o: RecOptions, cols: u64, rows: u64) -> core.CastHeader needs { std.sys.Env, std.sys.Clock } {
+    let h = core.CastHeader { version: o.version, width: cols, height: rows }
+    h.has_timestamp = true
+    h.timestamp = std.sys.Clock.wall().ns / 1000000000i64
+    if o.idle > 0.0 {
+        h.has_idle_time_limit = true
+        h.idle_time_limit = o.idle
+    }
+    if o.title.len() > 0u64 {
+        h.has_title = true
+        h.title = o.title.clone()
+    }
+    if o.command.len() > 0u64 {
+        h.has_command = true
+        h.command = o.command.clone()
+    }
+    for name in o.env.split(",") {
+        let value = env_of(name)
+        if value.len() > 0u64 { h.env.push(core.KvStr { key: name.clone(), value }) }
+    }
+    let kind = env_of("TERM")
+    if kind.len() > 0u64 {
+        if o.version == 3u64 {
+            let q = std.bytes.Bytes.new()
+            core.push_json_str(mut q, kind)
+            h.term_extra.push(core.KvStr { key: "type", value: std.text.from_utf8_lossy(q.view_of()) })
+        } else {
+            h.env.push(core.KvStr { key: "TERM", value: kind })
+        }
+    }
+    h
+}
+
+priv fn window(cols: u64, rows: u64) -> pty.WinSize { pty.WinSize.new(rows.to_u16(), cols.to_u16()) }
+
+/// Records until the program ends. Returns its exit status, 128 and more for a signal.
+priv fn record(o: RecOptions, mut k: Tape, live: bool, cols: u64, rows: u64) -> u64 needs { WaitSys, pty.PtySys, std.os.Libc, std.sys.Env } fails { std.sys.IoError } {
+    let shell = env_of("SHELL")
+    if shell.len() == 0u64 { shell = "/bin/sh" }
+    let args: Vec<str> = []
+    if o.command.len() > 0u64 {
+        shell = "/bin/sh"
+        args.push("-c")
+        args.push(o.command.clone())
+    }
+    let opts = pty.SpawnOptions.new(window(cols, rows))
+    opts.env = .Overlay { set: [("BLOODCAST_REC", "1")], unset: [] }
+    let p = pty.Pty.spawn(shell, args.view_of(), opts)?
+    let child = p.wait_handle().as_raw_fd() ?? -1i32
+    let keyboard = if live { 0i32 } else { -1i32 }
+    let out = std.bytes.Bytes.new()
+    let typed = std.bytes.Bytes.new()
+    let size = (cols, rows)
+    let ended = false
+    while !p.is_eof() {
+        let (from_child, from_keys) = wait_for(child, keyboard, if ended { 50i32 } else { 200i32 })
+        if from_keys {
+            let ks = keys(0i32)
+            if ks.len() == 0u64 { keyboard = -1i32 }
+            if is_pause(ks.view_of()) {
+                toggle_pause(mut k)
+                let _ = if k.paused { put(1i32, b"\x07\x1b]2;Recording paused\x07") } else { put(1i32, b"\x07\x1b]2;Recording\x07") }
+                continue
+            }
+            // A password prompt turns echo off. What is typed there is never written down.
+            if o.input && !p.line_mode().is_password_prompt() {
+                typed.push_bytes(ks.view_of())
+                flush_text(mut k, "i", mut typed, false)
+            }
+            let _ = try { p.write_all(ks.view_of())?; 0i32 } catch { std.sys.IoError { .. } => 1i32 }
+        }
+        if from_child {
+            let before = out.len()
+            let got = std.bytes.Bytes.new()
+            let _ = try { p.read_some(mut got)? } catch { std.sys.IoError { .. } => 0u64 }
+            if live { let _ = put(1i32, got.view_of()) }
+            out.push_bytes(got.view_of())
+            if out.len() > before { flush_text(mut k, "o", mut out, false) }
+        } else if ended {
+            break
+        } else if p.try_wait() is .Some(_) {
+            // Something the program left behind may keep the terminal open. Take what is there and stop.
+            ended = true
+        }
+        if live && o.cols == 0u64 && o.rows == 0u64 {
+            if size_of(1i32) is .Some(now) && now != size {
+                size = now
+                let _ = try { p.resize(window(now.0, now.1))?; 0i32 } catch { std.sys.IoError { .. } => 1i32 }
+                write_down(mut k, "r", "${now.0}x${now.1}")
+            }
+        }
+    }
+    flush_text(mut k, "o", mut out, true)
+    let end = p.close()
+    if end.code() is .Some(c) { return c.to_u64() }
+    if end.signal() is .Some(s) { return 128u64 + s.to_u64() }
+    1u64
+}
+
+pub fn rec(args: [str]) -> u8 needs { WaitSys, bloodcast.commands.Io, pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let .Some(o) = parse_rec(args) else {
+        bloodcast.commands.Io.note(rec_usage())
+        return 2u8
+    }
+    if env_of("BLOODCAST_REC").len() > 0u64 {
+        bloodcast.commands.Io.note("bloodcast rec: this terminal is already being recorded")
+        return 1u8
+    }
+    let there = std.sys.Fs.exists(o.path) catch { std.sys.IoError { .. } => false }
+    if there && !o.append && !o.overwrite {
+        bloodcast.commands.Io.note("bloodcast rec: ${o.path} already exists. Use --overwrite or --append")
+        return 1u8
+    }
+    let live = !o.headless && size_of(0i32) is .Some(_) && size_of(1i32) is .Some(_)
+    let (cols, rows) = if live { size_of(1i32) ?? (80u64, 24u64) } else { (80u64, 24u64) }
+    if o.cols > 0u64 { cols = o.cols }
+    if o.rows > 0u64 { rows = o.rows }
+
+    let k = Tape { fd: -1i32, v3: o.version == 3u64, base_us: 0u64, last_us: 0u64, start_ns: 0u64, paused_ns: 0u64 }
+    let first = std.bytes.Bytes.new()
+    let resized = false
+    if there && o.append {
+        let .Some(old) = bloodcast.commands.Io.read(o.path) else {
+            bloodcast.commands.Io.note("bloodcast rec: cannot read ${o.path}")
+            return 1u8
+        }
+        let cast = core.parse_cast(old.view_of()) catch {
+            core.CastError { message, line } => {
+                bloodcast.commands.Io.note("bloodcast rec: ${o.path} is not a recording. Line ${line}: ${message}")
+                return 1u8
+            }
+        }
+        if core.is_v1(old.view_of()) {
+            bloodcast.commands.Io.note("bloodcast rec: ${o.path} is asciicast v1, which cannot be added to. Convert it first")
+            return 1u8
+        }
+        k.v3 = cast.header.version == 3u64
+        k.base_us = core.event_us(core.cast_duration(cast))
+        k.last_us = k.base_us
+        if old[old.len() - 1u64] != '\n' { first.push_byte('\n') }
+        resized = true
+    } else {
+        first = core.write_cast(core.CastFile { header: new_header(o, cols, rows), events: [] })
+    }
+    let how: std.sys.OpenHow = if there && o.append { .Append } else if o.overwrite { .Truncate } else { .CreateNew }
+    let file = std.sys.Fs.open(o.path, how) catch {
+        std.sys.IoError { kind, .. } => {
+            bloodcast.commands.Io.note("bloodcast rec: cannot write ${o.path}: ${kind.message()}")
+            return 1u8
+        }
+    }
+    k.fd = file.borrow().raw_fd()
+    if !put(k.fd, first.view_of()) { k.failed = true }
+
+    if !o.quiet {
+        bloodcast.commands.Io.note(if live && o.command.len() == 0u64 { "Recording to ${o.path}. Type exit or press ctrl+d to stop, ctrl+\\ to pause." } else { "Recording to ${o.path}." })
+    }
+    let raw = live && std.os.term_exit_enter_raw(0i32, 1i32) == 0i32
+    k.start_ns = std.perf.now_ns()
+    if resized { write_down(mut k, "r", "${cols}x${rows}") }
+    let trouble = ""
+    let status: u64 = record(o, mut k, live, cols, rows) catch {
+        std.sys.IoError { kind, path } => {
+            trouble = "bloodcast rec: cannot start ${path}: ${kind.message()}"
+            1u64
+        }
+    }
+    if k.paused { toggle_pause(mut k) }
+    if k.v3 && trouble.len() == 0u64 { write_down(mut k, "x", "${status}") }
+    if raw { let _ = std.os.term_exit_finish_for(1i32, 1i32) }
+    std.sys.Fs.close_quiet(move file)
+    if trouble.len() > 0u64 {
+        bloodcast.commands.Io.note(trouble)
+        return 1u8
+    }
+    if k.failed {
+        bloodcast.commands.Io.note("bloodcast rec: ${o.path} is incomplete, because writing to it failed. Is the disk full?")
+        return 1u8
+    }
+    if o.scrub || o.redact.len() > 0u64 || o.preset.len() > 0u64 {
+        let patch: Vec<str> = ["patch", o.path.clone(), "--preset", if o.preset.len() > 0u64 { o.preset.clone() } else { "none" }, "--scrub", "-o", o.path.clone()]
+        for r in o.redact {
+            patch.push("--redact")
+            patch.push(r.clone())
+        }
+        if bloodcast.commands.run(patch.view_of()) != 0u8 {
+            bloodcast.commands.Io.note("bloodcast rec: ${o.path} was recorded but NOT scrubbed")
+            return 1u8
+        }
+    } else if !o.quiet {
+        bloodcast.commands.Io.note("Saved ${o.path}. To hide secrets: bloodcast patch ${o.path} --preset none --scrub -o ${o.path}")
+    }
+    if o.pass_status { (if status > 255u64 { 255u64 } else { status }).to_u8() } else { 0u8 }
+}

@@ -1,0 +1,707 @@
+/// Built-in Bloodcast presets (tutorial, ci, incident, agent, sec, demo),
+/// lightweight pure-Blood pattern matcher, poster frame picker, and patch pipeline.
+namespace core
+
+pub struct CustomMarkerRule {
+    pub pattern: str
+    pub kind: str
+    pub label: str
+    pub color: str
+    pub ignore_case: bool = true
+}
+
+pub struct PresetConfig {
+    pub preset: str = "tutorial"
+    pub scrub_secrets: bool = true
+    pub scrub_pii: bool = false
+    pub scrub_high_entropy: bool = false
+    pub custom_redacts: Vec<str> = []
+    pub custom_markers: Vec<CustomMarkerRule> = []
+    pub collapse_stasis_ms: u64 = 1500u64
+    pub stasis_speed: f64 = 12.0
+    pub max_idle_ms: u64 = 0u64
+    pub smooth_typing_ms: u64 = 0u64
+    /// Speed up steady log output that has no marker or command near it.
+    pub collapse_logs: bool = false
+}
+
+pub struct PatchResult {
+    pub cast: CastFile
+    pub scrub_count: u64
+    pub orig_duration: f64
+    pub new_duration: f64
+}
+
+priv fn contains_ci(hay: str, needle: str) -> bool {
+    let hl = hay.len()
+    let nl = needle.len()
+    if nl == 0u64 { return true }
+    if nl > hl { return false }
+    let limit = hl - nl + 1u64
+    let i: u64 = 0u64
+    while i < limit {
+        let j: u64 = 0u64
+        let ok = true
+        while j < nl {
+            let a = hay.byte(i + j)
+            let b = needle.byte(j)
+            let la = if a >= 'A' && a <= 'Z' { a + 32u8 } else { a }
+            let lb = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+            if la != lb { ok = false; break }
+            j += 1u64
+        }
+        if ok { return true }
+        i += 1u64
+    }
+    false
+}
+
+pub fn is_preset(name: str) -> bool {
+    name == "tutorial" || name == "ci" || name == "incident" || name == "agent" || name == "sec" || name == "demo" || name == "none"
+}
+
+pub fn preset_config(name: str) -> PresetConfig {
+    if name == "ci" {
+        PresetConfig {
+            preset: "ci",
+            scrub_secrets: true,
+            collapse_stasis_ms: 800u64,
+            stasis_speed: 16.0,
+            collapse_logs: true,
+        }
+    } else if name == "incident" {
+        PresetConfig {
+            preset: "incident",
+            scrub_secrets: true,
+            scrub_pii: true,
+            scrub_high_entropy: true,
+            collapse_stasis_ms: 2000u64,
+            stasis_speed: 8.0,
+        }
+    } else if name == "agent" {
+        PresetConfig {
+            preset: "agent",
+            scrub_secrets: true,
+            collapse_stasis_ms: 600u64,
+            stasis_speed: 20.0,
+        }
+    } else if name == "sec" {
+        PresetConfig {
+            preset: "sec",
+            scrub_secrets: true,
+            scrub_pii: true,
+            collapse_stasis_ms: 1500u64,
+            stasis_speed: 10.0,
+        }
+    } else if name == "demo" {
+        PresetConfig {
+            preset: "demo",
+            scrub_secrets: true,
+            collapse_stasis_ms: 700u64,
+            stasis_speed: 15.0,
+            max_idle_ms: 1200u64,
+            smooth_typing_ms: 85u64,
+        }
+    } else if name == "none" {
+        PresetConfig {
+            preset: "none",
+            scrub_secrets: false,
+            collapse_stasis_ms: 0u64,
+            stasis_speed: 1.0,
+        }
+    } else {
+        // Default: tutorial
+        PresetConfig {
+            preset: "tutorial",
+            scrub_secrets: false,
+            collapse_stasis_ms: 1500u64,
+            stasis_speed: 12.0,
+            smooth_typing_ms: 140u64,
+        }
+    }
+}
+
+/// A marker rule ready to run. A pattern that isn't a valid regex matches as plain text.
+priv struct CompiledRule {
+    re: Option<regex.Matcher>
+    rule: CustomMarkerRule
+}
+
+priv fn compile_rules(rules: [CustomMarkerRule]) -> Vec<CompiledRule> {
+    let out: Vec<CompiledRule> = []
+    for r in rules {
+        let pat = if r.ignore_case && !r.pattern.starts_with("(?i)") { "(?i)${r.pattern}" } else { r.pattern.clone() }
+        let re: Option<regex.Matcher> = try { .Some(regex.Matcher.compile(pat, regex.CompileOptions {})?) } catch { regex.Refused { .. } => .None }
+        out.push(CompiledRule {
+            re,
+            rule: CustomMarkerRule { pattern: r.pattern.clone(), kind: r.kind.clone(), label: r.label.clone(), color: r.color.clone(), ignore_case: r.ignore_case },
+        })
+    }
+    out
+}
+
+priv fn rule_matches(c: CompiledRule, text: str) -> bool {
+    if c.rule.pattern.len() == 0u64 { return false }
+    if c.re is .Some(re) { return regex.is_match(re, text) }
+    if c.rule.ignore_case { contains_ci(text, c.rule.pattern) } else { text.contains(c.rule.pattern) }
+}
+
+priv fn push_two(mut out: std.bytes.Bytes, v: i64) {
+    if v < 10i64 { out.push_byte('0') }
+    out.push_i64(v)
+}
+
+/// Formats Unix seconds as UTC: `2026-12-27T09:14:03Z`, or only the time of day.
+pub fn format_utc(secs: i64, with_date: bool) -> str {
+    let day = secs / 86400i64
+    let rem = secs % 86400i64
+    if rem < 0i64 { rem += 86400i64; day -= 1i64 }
+    let out = std.bytes.Bytes.new()
+    if with_date {
+        // Civil date from a day count, with years starting in March.
+        let z = day + 719468i64
+        let era = (if z >= 0i64 { z } else { z - 146096i64 }) / 146097i64
+        let doe = z - era * 146097i64
+        let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+        let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+        let mp = (5i64 * doy + 2i64) / 153i64
+        let mon = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+        let year = yoe + era * 400i64 + (if mon <= 2i64 { 1i64 } else { 0i64 })
+        out.push_i64(year)
+        out.push_byte('-')
+        push_two(mut out, mon)
+        out.push_byte('-')
+        push_two(mut out, doy - (153i64 * mp + 2i64) / 5i64 + 1i64)
+        out.push_byte('T')
+    }
+    push_two(mut out, rem / 3600i64)
+    out.push_byte(':')
+    push_two(mut out, (rem % 3600i64) / 60i64)
+    out.push_byte(':')
+    push_two(mut out, rem % 60i64)
+    out.push_byte('Z')
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Puts the wall-clock time on an incident recording: about ten ticks, and a time on every other marker.
+priv fn add_wall_clock(header: CastHeader, duration: f64, mut markers: Vec<BcMarker>) {
+    if !header.has_timestamp { return }
+    for m in mut markers { m.label = "${format_utc(header.timestamp + m.t.to_i64(), false)} ${m.label}" }
+    let steps: [f64; 8] = [5.0, 15.0, 30.0, 60.0, 300.0, 900.0, 3600.0, 21600.0]
+    let step = steps[7]
+    let i: u64 = 0u64
+    while i < 8u64 {
+        if duration / steps[i] <= 10.0 { step = steps[i]; break }
+        i += 1u64
+    }
+    let t: f64 = 0.0
+    let n: u64 = 0u64
+    while t <= duration && n < 500u64 {
+        markers.push(BcMarker { t, kind: "clock", label: format_utc(header.timestamp + t.to_i64(), t == 0.0), color: "#94a3b8" })
+        t += step
+        n += 1u64
+    }
+}
+
+/// True if `s`, the text before a prompt sign, looks like a prompt: a path, a host, a branch, or nothing.
+priv fn is_prompt_prefix(s: str) -> bool {
+    if s.len() == 0u64 { return true }
+    if s.len() > 80u64 { return false }
+    let first = s.byte(0u64)
+    let last = s.byte(s.len() - 1u64)
+    s.contains("~") || s.contains("@") || first == '/' || first == '[' || first == '(' || last == ')' || last == ']'
+}
+
+/// Returns the command on a finished prompt line, such as `~/dev (main) $ make test`.
+pub fn extract_prompt_cmd(line: str) -> Option<str> {
+    let t = line.trim()
+    let signs: [str; 7] = ["$ ", "% ", "# ", "❯ ", "➜ ", "λ ", "> "]
+    let best: u64 = 0u64
+    let best_at = t.len()
+    let i: u64 = 0u64
+    while i < 7u64 {
+        let at = t.find(signs[i]) catch { std.NotFound {} => t.len() }
+        if at < best_at { best_at = at; best = i }
+        i += 1u64
+    }
+    if best_at == t.len() { return .None }
+    let prefix = t[0u64..best_at].trim()
+    if !is_prompt_prefix(prefix) { return .None }
+    // `76% done` is progress, not a prompt.
+    if best == 1u64 && best_at > 0u64 {
+        let before = t.byte(best_at - 1u64)
+        if before >= '0' && before <= '9' { return .None }
+    }
+    let cmd = t[best_at + signs[best].len()..t.len()].trim()
+    if best == 4u64 {
+        // oh-my-zsh: `➜  dir git:(main) ✗ cmd`
+        let mark = cmd.find("✗ ") catch { std.NotFound {} => cmd.len() }
+        if mark < cmd.len() {
+            cmd = cmd[mark + 4u64..cmd.len()].trim()
+        } else if cmd.contains("git:(") {
+            let close = cmd.find(") ") catch { std.NotFound {} => cmd.len() }
+            if close == cmd.len() { return .None }
+            cmd = cmd[close + 2u64..cmd.len()].trim()
+        }
+    }
+    if cmd.len() < 2u64 { return .None }
+    let c = cmd.byte(0u64)
+    if c == '#' { return .None }
+    // `#` and `>` also start headings and quotes, so expect something that looks like a command.
+    if best == 2u64 || best == 6u64 {
+        let ok = (c >= 'a' && c <= 'z') || c == '.' || c == '/' || c == '~'
+        if !ok { return .None }
+    }
+    .Some(cmd)
+}
+
+/// Joins the rows of a wrapped line that ends at `row`.
+priv fn logical_line(term: VtTerm, row: u64) -> str {
+    let first = row
+    while first > 0u64 && term.row_wrapped_at(first - 1u64) { first -= 1u64 }
+    let out = std.bytes.Bytes.new()
+    while first <= row {
+        let bs = term.row_bytes(first)
+        out.push_bytes(bs.view_of())
+        first += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn truncate_label(s: str, max_len: u64) -> str {
+    let t = s.trim()
+    if t.len() <= max_len { return t }
+    let end = t.floor_char_boundary(max_len)
+    t[0u64..end].clone()
+}
+
+priv fn has_marker_near(markers: [BcMarker], t: f64, label: str) -> bool {
+    let n = markers.len()
+    let i: u64 = 0u64
+    while i < n {
+        let mk = markers[i]
+        let dt = if mk.t > t { mk.t - t } else { t - mk.t }
+        if dt < 1.0 && mk.label == label { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// A step of a coding agent: `⏺ Update(cart.js)` in Claude Code, `• Ran npm test` in Codex.
+priv fn agent_step(line: str) -> Option<str> {
+    for sign in ["⏺", "●", "•"] {
+        if !line.starts_with(sign) { continue }
+        let rest = line[sign.len()..line.len()].trim()
+        let n: u64 = 0u64
+        while n < rest.len() && ((rest.byte(n) >= 'A' && rest.byte(n) <= 'Z') || (rest.byte(n) >= 'a' && rest.byte(n) <= 'z')) { n += 1u64 }
+        if n < 2u64 || n >= rest.len() { return .None }
+        if rest.byte(n) == '(' && rest.contains(")") { return .Some(rest.clone()) }
+        let word = rest[0u64..n]
+        if sign == "•" && (word == "Ran" || word == "Edited" || word == "Added" || word == "Deleted") { return .Some(rest.clone()) }
+        return .None
+    }
+    .None
+}
+
+priv fn has_cmd_near(cmds: [BcCommand], t: f64, cmd: str) -> bool {
+    let n = cmds.len()
+    if n > 0u64 {
+        let last = cmds[n - 1u64]
+        let dt = if t > last.t { t - last.t } else { last.t - t }
+        if dt < 1.5 && last.cmd == cmd { return true }
+    }
+    false
+}
+
+priv fn analyze_preset_line(
+    cfg: PresetConfig,
+    rules: [CompiledRule],
+    line: str,
+    t: f64,
+    mut chapters: Vec<BcChapter>,
+    mut markers: Vec<BcMarker>,
+    mut commands: Vec<BcCommand>,
+    // A full-screen program painted this line, or it came back when one closed.
+    repaint: bool,
+) {
+    let tr = line.trim()
+    if tr.len() == 0u64 { return }
+
+    // Command extraction across all presets
+    if extract_prompt_cmd(tr) is .Some(cmd) {
+        let again = false
+        if repaint { for c in commands { if c.cmd == cmd { again = true } } }
+        if !again && !has_cmd_near(commands.view_of(), t, cmd) {
+            commands.push(BcCommand { t, cmd: truncate_label(cmd, 80u64) })
+            if cfg.preset == "tutorial" || cfg.preset == "demo" || cfg.preset == "incident" {
+                let lbl = truncate_label(cmd, 36u64)
+                if chapters.len() == 0u64 || t - chapters[chapters.len() - 1u64].t >= 2.0 {
+                    chapters.push(BcChapter { t, label: lbl })
+                }
+            }
+            if cfg.preset == "sec" {
+                if contains_ci(cmd, "nmap") || contains_ci(cmd, "ffuf") || contains_ci(cmd, "curl")
+                    || contains_ci(cmd, "sqlmap") || contains_ci(cmd, "gobuster") || contains_ci(cmd, "nikto")
+                    || contains_ci(cmd, "nuclei") || contains_ci(cmd, "hydra") {
+                    let lbl = truncate_label(cmd, 42u64)
+                    if !has_marker_near(markers.view_of(), t, lbl) {
+                        markers.push(BcMarker { t, kind: "phase", label: lbl, color: "#f59e0b" })
+                    }
+                }
+            }
+        }
+    }
+
+    // Preset-specific automatic markers
+    if cfg.preset == "ci" {
+        if tr.contains("ERROR") || tr.contains("FAIL") || tr.contains("PANIC") || tr.contains("FAILED")
+            || tr.contains("assertion failed") || tr.contains("non-zero") || tr.contains("Traceback")
+            || (tr.contains("exit code ") && !tr.contains("exit code 0")) {
+            let lbl = truncate_label(tr, 120u64)
+            if !has_marker_near(markers.view_of(), t, lbl) {
+                markers.push(BcMarker { t, kind: "error", label: lbl, color: "#ef4444" })
+            }
+        } else if (tr.contains("PASS") || tr.contains("ok:") || tr.contains("SUCCESS") || tr.contains("passed"))
+            && (tr.contains("test") || tr.contains("build") || tr.contains("ok:")) {
+            let lbl = truncate_label(tr, 120u64)
+            if !has_marker_near(markers.view_of(), t, lbl) {
+                markers.push(BcMarker { t, kind: "pass", label: lbl, color: "#22c55e" })
+            }
+        }
+    } else if cfg.preset == "incident" {
+        if contains_ci(tr, "error") || contains_ci(tr, "crit") || contains_ci(tr, "alert")
+            || contains_ci(tr, "oom") || contains_ci(tr, "timeout") || tr.contains("503")
+            || tr.contains("500") || contains_ci(tr, "panic") || contains_ci(tr, "refused") {
+            let lbl = truncate_label(tr, 120u64)
+            if !has_marker_near(markers.view_of(), t, lbl) {
+                markers.push(BcMarker { t, kind: "error", label: lbl, color: "#ef4444" })
+            }
+        }
+    } else if cfg.preset == "agent" {
+        if agent_step(tr) is .Some(step) {
+            // Agents paint their screen again and again, so a step counts once.
+            let lbl = truncate_label(step, 120u64)
+            let seen = false
+            for m in markers { if m.label == lbl { seen = true } }
+            if !seen { markers.push(BcMarker { t, kind: "tool", label: lbl, color: "#3b82f6" }) }
+        } else if contains_ci(tr, "tool call") || contains_ci(tr, "tool_call") || contains_ci(tr, "invoke")
+            || contains_ci(tr, "edit_file") || contains_ci(tr, "write_file") || contains_ci(tr, "run_command")
+            || contains_ci(tr, "executing") {
+            let lbl = truncate_label(tr, 120u64)
+            if !has_marker_near(markers.view_of(), t, lbl) {
+                markers.push(BcMarker { t, kind: "tool", label: lbl, color: "#3b82f6" })
+            }
+        } else if tr.contains("ERROR") || tr.contains("FAIL") || tr.contains("PANIC")
+            || tr.contains("regression") || tr.contains("FAILED") {
+            let lbl = truncate_label(tr, 120u64)
+            if !has_marker_near(markers.view_of(), t, lbl) {
+                markers.push(BcMarker { t, kind: "error", label: lbl, color: "#ef4444" })
+            }
+        }
+    } else if cfg.preset == "sec" {
+        if contains_ci(tr, "http/1.1 200") || contains_ci(tr, "http/2 200") || contains_ci(tr, "200 ok")
+            || contains_ci(tr, "http/1.1 500") || contains_ci(tr, "500 internal") {
+            let col = if tr.contains("500") { "#ef4444" } else { "#22c55e" }
+            let lbl = truncate_label(tr, 120u64)
+            if !has_marker_near(markers.view_of(), t, lbl) {
+                markers.push(BcMarker { t, kind: "http", label: lbl, color: col })
+            }
+        }
+    }
+
+    // Custom user-supplied marker rules
+    let ri: u64 = 0u64
+    while ri < rules.len() {
+        let rule = rules[ri].rule
+        if rule_matches(rules[ri], tr) {
+            let lbl = if rule.label.len() > 0u64 { rule.label.clone() } else { truncate_label(tr, 120u64) }
+            let col = if rule.color.len() > 0u64 { rule.color.clone() } else { "#a855f7" }
+            if !has_marker_near(markers.view_of(), t, lbl) {
+                markers.push(BcMarker { t, kind: rule.kind.clone(), label: lbl, color: col })
+            }
+        }
+        ri += 1u64
+    }
+}
+
+pub fn patch_cast(cast: CastFile, cfg: PresetConfig) -> PatchResult {
+    let orig_duration = cast_duration(cast)
+    let scrub_opts = ScrubOptions {
+        scrub_secrets: cfg.scrub_secrets,
+        scrub_pii: cfg.scrub_pii,
+        scrub_high_entropy: cfg.scrub_high_entropy,
+        custom_strings: cfg.custom_redacts.clone(),
+    }
+    let (cleaned, report) = scrub_cast(cast, scrub_opts)
+
+    // Analyze rendered lines for commands, chapters, and markers
+    let chapters: Vec<BcChapter> = []
+    let markers: Vec<BcMarker> = []
+    let commands: Vec<BcCommand> = []
+    let term = VtTerm.new(cleaned.header.height, cleaned.header.width)
+    let lt = LineTracker.new()
+    let rules = compile_rules(cfg.custom_markers.view_of())
+    let i: u64 = 0u64
+    while i < cleaned.events.len() {
+        let ev = cleaned.events[i]
+        if ev.code == "o" {
+            let was_alt = term.in_alt
+            term.feed_str(ev.data)
+            let repaint = was_alt || term.in_alt
+            let bs = std.bytes.of_str(ev.data)
+            lt.advance(mut term, bs.view_of(), i + 1u64, ev.t)
+            for ln in lt.out {
+                // The first rows of a wrapped line wait for its last row.
+                if ln.now != NO_ROW && term.row_wrapped_at(ln.now) { continue }
+                let txt = if ln.now != NO_ROW { logical_line(term, ln.now) } else { std.text.from_utf8_lossy(ln.text.view_of()) }
+                analyze_preset_line(cfg, rules.view_of(), txt, ln.t, mut chapters, mut markers, mut commands, repaint)
+            }
+        } else if ev.code == "m" && ev.data.len() > 0u64 {
+            chapters.push(BcChapter { t: ev.t, label: truncate_label(ev.data, 36u64) })
+        } else if ev.code == "r" {
+            if parse_resize_dims(ev.data) is .Some(dims) {
+                term.resize(dims.1, dims.0)
+                term.clear_dirty()
+            }
+        }
+        i += 1u64
+    }
+
+    if lt.open.len() > 0u64 {
+        let txt = logical_line(term, term.cursor_row())
+        analyze_preset_line(cfg, rules.view_of(), txt, lt.open_t, mut chapters, mut markers, mut commands, false)
+    }
+
+    if chapters.len() == 0u64 && cleaned.events.len() > 0u64 {
+        chapters.push(BcChapter { t: 0.0, label: "Start" })
+    }
+
+    let speed_opts = SpeedOptions {
+        collapse_stasis_ms: cfg.collapse_stasis_ms,
+        stasis_speed: cfg.stasis_speed,
+        max_idle_ms: cfg.max_idle_ms,
+        smooth_typing_ms: cfg.smooth_typing_ms,
+        collapse_logs: cfg.collapse_logs,
+    }
+    // Moments worth watching keep their speed.
+    let pins: Vec<f64> = []
+    for m in markers { pins.push(m.t) }
+    for c in commands { pins.push(c.t) }
+    pins.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let (compressed, tm) = compress_stasis_around(cleaned, speed_opts, pins.view_of())
+    if cfg.preset == "incident" { add_wall_clock(cleaned.header, orig_duration, mut markers) }
+
+    // Remap manifest timestamps through TimeMap
+    let mapped_ch: Vec<BcChapter> = []
+    for c in chapters {
+        mapped_ch.push(BcChapter { t: remap_time(tm, c.t), label: c.label })
+    }
+    let mapped_mk: Vec<BcMarker> = []
+    for m in markers {
+        mapped_mk.push(BcMarker { t: remap_time(tm, m.t), kind: m.kind, label: m.label, color: m.color })
+    }
+    let mapped_cm: Vec<BcCommand> = []
+    for c in commands {
+        mapped_cm.push(BcCommand { t: remap_time(tm, c.t), cmd: c.cmd })
+    }
+    let new_duration = cast_duration(compressed)
+    let out_header = compressed.header
+    out_header.bloodcast = BcManifest {
+        present: true,
+        version: 1u64,
+        preset: cfg.preset.clone(),
+        chapters: mapped_ch,
+        markers: mapped_mk,
+        commands: mapped_cm,
+        rules: BcRules {
+            collapse_stasis_ms: cfg.collapse_stasis_ms,
+            stasis_speed: cfg.stasis_speed,
+        },
+    }
+    PatchResult {
+        cast: CastFile { header: out_header, events: compressed.events },
+        scrub_count: report.redactions,
+        orig_duration,
+        new_duration,
+    }
+}
+
+/// Scores keyframes by visual density (non-blank cells + styled color variety) for README posters.
+pub fn pick_best_poster_time(idx: ReplayIndex) -> f64 {
+    let best_t: f64 = 0.0
+    let best_score: i64 = -1i64
+    let i: u64 = 0u64
+    while i < idx.keyframes.len() {
+        let kf = idx.keyframes[i]
+        let t = kf.term
+        let rows = t.rows()
+        let cols = t.cols()
+        let non_empty: i64 = 0i64
+        let colored: i64 = 0i64
+        let r: u64 = 0u64
+        while r < rows {
+            let line_chars: i64 = 0i64
+            let c: u64 = 0u64
+            while c < cols {
+                let cell = t.cell_at(r, c)
+                if cell.width > 0u8 && cell.cp > 32u32 {
+                    line_chars += 1i64
+                    if cell.fg != COLOR_DEFAULT || cell.bg != COLOR_DEFAULT { colored += 1i64 }
+                }
+                c += 1u64
+            }
+            if line_chars > 0i64 { non_empty += 1i64 }
+            r += 1u64
+        }
+        let score = non_empty * 10i64 + colored
+        if score > best_score {
+            best_score = score
+            best_t = kf.t
+        }
+        i += 1u64
+    }
+    best_t
+}
+
+/// Parses a JSON PresetConfig object from the Studio Visual Preset Builder.
+pub fn parse_preset_config_json(raw: [u8]) -> PresetConfig {
+    let cfg = preset_config("tutorial")
+    let text = std.text.from_utf8_lossy(raw)
+    if text.contains("\"ci\"") { cfg = preset_config("ci") }
+    else if text.contains("\"incident\"") { cfg = preset_config("incident") }
+    else if text.contains("\"agent\"") { cfg = preset_config("agent") }
+    else if text.contains("\"sec\"") { cfg = preset_config("sec") }
+    else if text.contains("\"demo\"") { cfg = preset_config("demo") }
+    else if text.contains("\"none\"") { cfg = preset_config("none") }
+    let pos: u64 = 0u64
+    let n = raw.len()
+    let scratch = std.bytes.Bytes.new()
+    while pos < n && raw[pos] != '{' { pos += 1u64 }
+    if pos >= n { return cfg }
+    pos += 1u64
+    while pos < n {
+        while pos < n && (raw[pos] == ' ' || raw[pos] == '\n' || raw[pos] == '\r' || raw[pos] == '\t' || raw[pos] == ',') {
+            pos += 1u64
+        }
+        if pos >= n || raw[pos] == '}' { break }
+        if raw[pos] != '"' { break }
+        let kbuf = std.bytes.Bytes.new()
+        // Parse key
+        pos += 1u64
+        while pos < n && raw[pos] != '"' {
+            kbuf.push_byte(raw[pos])
+            pos += 1u64
+        }
+        if pos < n { pos += 1u64 }
+        while pos < n && (raw[pos] == ' ' || raw[pos] == ':') { pos += 1u64 }
+        let k = std.text.from_utf8_lossy(kbuf.view_of())
+        if k == "preset" && pos < n && raw[pos] == '"' {
+            pos += 1u64
+            scratch.clear()
+            while pos < n && raw[pos] != '"' { scratch.push_byte(raw[pos]); pos += 1u64 }
+            if pos < n { pos += 1u64 }
+            cfg.preset = std.text.from_utf8_lossy(scratch.view_of())
+        } else if k == "scrub_secrets" {
+            if pos + 4u64 <= n && raw[pos] == 't' { cfg.scrub_secrets = true; pos += 4u64 }
+            else if pos + 5u64 <= n && raw[pos] == 'f' { cfg.scrub_secrets = false; pos += 5u64 }
+        } else if k == "scrub_pii" {
+            if pos + 4u64 <= n && raw[pos] == 't' { cfg.scrub_pii = true; pos += 4u64 }
+            else if pos + 5u64 <= n && raw[pos] == 'f' { cfg.scrub_pii = false; pos += 5u64 }
+        } else if k == "scrub_high_entropy" {
+            if pos + 4u64 <= n && raw[pos] == 't' { cfg.scrub_high_entropy = true; pos += 4u64 }
+            else if pos + 5u64 <= n && raw[pos] == 'f' { cfg.scrub_high_entropy = false; pos += 5u64 }
+        } else if k == "collapse_stasis_ms" {
+            let v: u64 = 0u64
+            while pos < n && raw[pos] >= '0' && raw[pos] <= '9' {
+                v = v * 10u64 + (raw[pos] - '0').to_u64()
+                pos += 1u64
+            }
+            cfg.collapse_stasis_ms = v
+        } else if k == "stasis_speed" {
+            let s = pos
+            while pos < n && ((raw[pos] >= '0' && raw[pos] <= '9') || raw[pos] == '.') { pos += 1u64 }
+            if parse_f64_fast(raw[s..pos]) is .Some(fv) { cfg.stasis_speed = fv }
+        } else if k == "custom_redacts" && pos < n && raw[pos] == '[' {
+            pos += 1u64
+            cfg.custom_redacts = []
+            while pos < n && raw[pos] != ']' {
+                while pos < n && (raw[pos] == ' ' || raw[pos] == ',' || raw[pos] == '\n') { pos += 1u64 }
+                if pos < n && raw[pos] == '"' {
+                    pos += 1u64
+                    scratch.clear()
+                    while pos < n && raw[pos] != '"' {
+                        if raw[pos] == '\\' && pos + 1u64 < n { pos += 1u64 }
+                        scratch.push_byte(raw[pos])
+                        pos += 1u64
+                    }
+                    if pos < n { pos += 1u64 }
+                    let s = std.text.from_utf8_lossy(scratch.view_of())
+                    if s.len() > 0u64 { cfg.custom_redacts.push(s) }
+                } else {
+                    break
+                }
+            }
+            if pos < n { pos += 1u64 }
+        } else if k == "custom_markers" && pos < n && raw[pos] == '[' {
+            pos += 1u64
+            cfg.custom_markers = []
+            while pos < n && raw[pos] != ']' {
+                while pos < n && (raw[pos] == ' ' || raw[pos] == ',' || raw[pos] == '\n') { pos += 1u64 }
+                if pos < n && raw[pos] == '{' {
+                    pos += 1u64
+                    let pat: str = ""
+                    let kind: str = "custom"
+                    let label: str = ""
+                    let color: str = "#a855f7"
+                    while pos < n && raw[pos] != '}' {
+                        while pos < n && (raw[pos] == ' ' || raw[pos] == ',' || raw[pos] == '\n') { pos += 1u64 }
+                        if pos >= n || raw[pos] == '}' { break }
+                        if raw[pos] != '"' { break }
+                        pos += 1u64
+                        let fk = std.bytes.Bytes.new()
+                        while pos < n && raw[pos] != '"' { fk.push_byte(raw[pos]); pos += 1u64 }
+                        if pos < n { pos += 1u64 }
+                        while pos < n && (raw[pos] == ' ' || raw[pos] == ':') { pos += 1u64 }
+                        let fks = std.text.from_utf8_lossy(fk.view_of())
+                        if pos < n && raw[pos] == '"' {
+                            pos += 1u64
+                            scratch.clear()
+                            while pos < n && raw[pos] != '"' {
+                                if raw[pos] == '\\' && pos + 1u64 < n { pos += 1u64 }
+                                scratch.push_byte(raw[pos])
+                                pos += 1u64
+                            }
+                            if pos < n { pos += 1u64 }
+                            let fv = std.text.from_utf8_lossy(scratch.view_of())
+                            if fks == "pattern" { pat = fv }
+                            else if fks == "kind" { kind = fv }
+                            else if fks == "label" { label = fv }
+                            else if fks == "color" { color = fv }
+                        } else {
+                            while pos < n && raw[pos] != ',' && raw[pos] != '}' { pos += 1u64 }
+                        }
+                    }
+                    if pos < n { pos += 1u64 }
+                    if pat.len() > 0u64 {
+                        cfg.custom_markers.push(CustomMarkerRule { pattern: pat, kind, label, color })
+                    }
+                } else {
+                    break
+                }
+            }
+            if pos < n { pos += 1u64 }
+        } else {
+            // Skip unknown value
+            if pos < n && raw[pos] == '"' {
+                pos += 1u64
+                while pos < n && raw[pos] != '"' {
+                    if raw[pos] == '\\' { pos += 2u64 } else { pos += 1u64 }
+                }
+                if pos < n { pos += 1u64 }
+            } else {
+                while pos < n && raw[pos] != ',' && raw[pos] != '}' { pos += 1u64 }
+            }
+        }
+    }
+    cfg
+}

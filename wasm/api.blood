@@ -1,0 +1,283 @@
+/// Lean freestanding WASM player ABI wrapping `core/player_lite.blood` + `core/vt_lite.blood`.
+/// Zero host imports, zero `unsafe`, zero `from_utf8_lossy`, zero `std.Map`.
+/// Every writer returns total byte length needed and writes `min(total, out.len())`;
+/// passing `(0, 0)` performs a sizing probe without writing.
+namespace bloodcast.wasm
+
+priv struct BcPlayer {
+    priv cast: core.LiteCast
+    priv cuts: Vec<(f64, f64)>
+    priv idx: core.LiteIndex
+    priv scratch: std.bytes.Bytes
+    priv cache_kind: u8
+    priv cache_arg: u32
+    priv cache_limit: u32
+    priv cache_query: Vec<u8>
+}
+
+priv fn write_out_slice(src: [u8], mut out: [u8]) -> i64 {
+    if out.len() > 0u64 {
+        let _ = std.slice.copy_bytes(mut out, src)
+    }
+    src.len().to_i64()
+}
+
+
+priv fn encode_frame_into(term: core.VtTerm, ev_idx: u32, mut out: std.bytes.Bytes) {
+    if term.in_alt { encode_screen(term.alt, 2u8, ev_idx, mut out) } else { encode_screen(term.primary, 0u8, ev_idx, mut out) }
+}
+
+priv fn encode_screen(s: core.VtScreen, alt_flag: u8, ev_idx: u32, mut out: std.bytes.Bytes) {
+    out.clear()
+    let cols = s.cols
+    let rows = s.rows
+    let flags = alt_flag
+    if s.cursor_visible { flags = flags | 1u8 }
+    // 16-byte LE header
+    out.push_u16_le(cols.to_u16())
+    out.push_u16_le(rows.to_u16())
+    out.push_u16_le(s.cursor_row.to_u16())
+    out.push_u16_le(s.cursor_col.to_u16())
+    out.push_byte(flags)
+    out.push_byte(0u8)
+    out.push_u32_le(ev_idx)
+    out.push_u16_le(0u16)
+
+    let run_bytes = std.bytes.Bytes.new()
+    let r: u64 = 0u64
+    while r < rows {
+        let base = s.phys_row(r) * cols
+        let end_col = cols
+        while end_col > 0u64 {
+            let c = s.cells[base + end_col - 1u64]
+            let styled_blank = c.bg != core.COLOR_DEFAULT
+                || (c.attrs & (core.ATTR_REVERSE | core.ATTR_UNDERLINE | core.ATTR_STRIKE)) != 0u16
+            if !styled_blank && (c.width == core.WIDTH_EMPTY || (c.width == core.WIDTH_NARROW && (c.cp == 0u32 || c.cp == 32u32))) {
+                end_col -= 1u64
+            } else {
+                break
+            }
+        }
+        if end_col == 0u64 {
+            out.push_u16_le(0u16)
+            r += 1u64
+            continue
+        }
+        let count_pos = out.len()
+        out.push_u16_le(0u16)
+        let run_count: u16 = 0u16
+        let col: u64 = 0u64
+        while col < end_col {
+            let first = s.cells[base + col]
+            if first.width == core.WIDTH_WIDE_TAIL { col += 1u64; continue }
+            let fg = first.fg
+            let bg = first.bg
+            let attrs = first.attrs
+            let start_c = col
+            run_bytes.clear()
+            while col < end_col {
+                let c = s.cells[base + col]
+                if c.width == core.WIDTH_WIDE_TAIL { col += 1u64; continue }
+                if c.fg != fg || c.bg != bg || c.attrs != attrs { break }
+                if c.width == core.WIDTH_EMPTY || c.cp == 0u32 {
+                    run_bytes.push_byte(' ')
+                } else {
+                    core.push_utf8_scalar(mut run_bytes, c.cp)
+                }
+                if c.width == core.WIDTH_WIDE_HEAD {
+                    col += 2u64
+                } else {
+                    col += 1u64
+                }
+            }
+            let rlen = run_bytes.len()
+            let r_end = if col < end_col { col } else { end_col }
+            out.push_u16_le(start_c.to_u16())
+            out.push_u16_le(r_end.to_u16())
+            out.push_u32_le(fg)
+            out.push_u32_le(bg)
+            out.push_u16_le(attrs)
+            out.push_u16_le(rlen.to_u16())
+            if rlen > 0u64 { out.push_bytes(run_bytes.view_of()) }
+            run_count = run_count + 1u16
+        }
+        let slot = out.slice_mut(count_pos, count_pos + 2u64)
+        slot[0] = (run_count & 0xFFu16).to_u8()
+        slot[1] = ((run_count >> 8) & 0xFFu16).to_u8()
+        r += 1u64
+    }
+}
+
+/// Appends `head`, then `[time, data]` for every event with this code.
+priv fn push_events(mut b: std.bytes.Bytes, head: str, cast: core.LiteCast, code: u8) {
+    b.push_str(head)
+    let first = true
+    let i: u64 = 0u64
+    while i < cast.events.len() {
+        let ev = cast.events[i]
+        if ev.code == code {
+            if !first { b.push_byte(',') }
+            first = false
+            b.push_byte('[')
+            core.push_f64_compact(mut b, ev.t, 3u64)
+            b.push_byte(',')
+            core.push_json_bytes(mut b, ev.data.view_of())
+            b.push_byte(']')
+        }
+        i += 1u64
+    }
+}
+
+/// How many bytes were printed in each of 96 equal parts of the recording.
+priv fn push_wave(mut b: std.bytes.Bytes, cast: core.LiteCast, duration: f64) {
+    b.push_str(",\"wave\":[")
+    let i: u64 = 0u64
+    let part: u64 = 1u64
+    while part <= 96u64 {
+        let sum: u64 = 0u64
+        while i < cast.events.len() && (part == 96u64 || cast.events[i].t * 96.0 < duration * part.to_f64()) {
+            if cast.events[i].code == 'o' { sum += cast.events[i].data.len() }
+            i += 1u64
+        }
+        if part > 1u64 { b.push_byte(',') }
+        core.push_dec(mut b, sum)
+        part += 1u64
+    }
+    b.push_byte(']')
+}
+
+/// Opens a recording. Pauses over `idle_ms` are shortened to it; 0 keeps them.
+@export("bc_open")
+pub fn bc_open(data: [u8], idle_ms: u32) -> u64 {
+    let .Some(cast) = core.parse_cast_lite(data) else { return 0u64 }
+    let cuts: Vec<(f64, f64)> = if idle_ms > 0u32 { core.limit_idle_lite(mut cast, idle_ms.to_f64() / 1000.0) } else { [] }
+    let idx = core.build_index_lite(cast)
+    let player = BcPlayer {
+        cast,
+        cuts,
+        idx,
+        scratch: std.bytes.Bytes.new(),
+        cache_kind: 0u8,
+        cache_arg: 0u32,
+        cache_limit: 0u32,
+        cache_query: [],
+    }
+    match std.hot.try_box_new_shared<BcPlayer>(move player) {
+        .Ok(h) => h,
+        .Err(_) => 0u64,
+    }
+}
+
+@export("bc_close")
+pub fn bc_close(h: u64) {
+    let _ = std.hot.try_box_drop<BcPlayer>(h)
+}
+
+@export("bc_get_meta")
+pub fn bc_get_meta(h: u64, mut out: [u8]) -> i64 {
+    let .Some(s) = std.hot.try_box_take<BcPlayer>(h) else { return -1i64 }
+    defer { std.hot.box_put<BcPlayer>(h, move s) }
+    if out.len() > 0u64 && s.cache_kind == 1u8 {
+        return write_out_slice(s.scratch.view_of(), mut out)
+    }
+    s.scratch.clear()
+    let b = s.scratch
+    b.push_str("{\"width\":")
+    core.push_dec(mut b, s.cast.width)
+    b.push_str(",\"height\":")
+    core.push_dec(mut b, s.cast.height)
+    b.push_str(",\"duration\":")
+    core.push_f64_compact(mut b, s.idx.duration, 4u64)
+    b.push_str(",\"eventCount\":")
+    core.push_dec(mut b, s.cast.events.len())
+    b.push_str(",\"kfCount\":")
+    core.push_dec(mut b, s.idx.keyframes.len())
+    b.push_str(",\"header\":")
+    if s.cast.header_raw.len() > 0u64 {
+        b.push_bytes(s.cast.header_raw.view_of())
+    } else {
+        b.push_str("{}")
+    }
+    push_wave(mut b, s.cast, s.idx.duration)
+    push_events(mut b, ",\"inputs\":[", s.cast, 'i')
+    push_events(mut b, "],\"marks\":[", s.cast, 'm')
+    b.push_str("],\"cuts\":[")
+    let i: u64 = 0u64
+    while i < s.cuts.len() {
+        if i > 0u64 { b.push_byte(',') }
+        b.push_byte('[')
+        core.push_f64_compact(mut b, s.cuts[i].0, 3u64)
+        b.push_byte(',')
+        core.push_f64_compact(mut b, s.cuts[i].1, 3u64)
+        b.push_byte(']')
+        i += 1u64
+    }
+    b.push_str("]}")
+    let ret = write_out_slice(b.view_of(), mut out)
+    s.scratch = b
+    s.cache_kind = 1u8
+    ret
+}
+
+/// The screen at a time in ms (`kind` 2) or after a number of events (`kind` 3).
+priv fn frame_at(h: u64, kind: u8, arg: u32, mut out: [u8]) -> i64 {
+    let .Some(s) = std.hot.try_box_take<BcPlayer>(h) else { return -1i64 }
+    defer { std.hot.box_put<BcPlayer>(h, move s) }
+    if out.len() == 0u64 || s.cache_kind != kind || s.cache_arg != arg {
+        let ev = arg.to_u64()
+        if kind == 2u8 { ev = core.event_at_lite(s.cast, s.idx, arg.to_f64() / 1000.0) }
+        let term = core.seek_event_lite(s.cast, s.idx, ev)
+        encode_frame_into(term, ev.to_u32(), mut s.scratch)
+        s.cache_kind = kind
+        s.cache_arg = arg
+    }
+    write_out_slice(s.scratch.view_of(), mut out)
+}
+
+@export("bc_seek")
+pub fn bc_seek(h: u64, time_ms: u32, mut out: [u8]) -> i64 { frame_at(h, 2u8, time_ms, mut out) }
+
+@export("bc_seek_event")
+pub fn bc_seek_event(h: u64, ev_idx: u32, mut out: [u8]) -> i64 { frame_at(h, 3u8, ev_idx, mut out) }
+
+@export("bc_search")
+pub fn bc_search(h: u64, query: [u8], limit: u32, mut out: [u8]) -> i64 {
+    let .Some(s) = std.hot.try_box_take<BcPlayer>(h) else { return -1i64 }
+    defer { std.hot.box_put<BcPlayer>(h, move s) }
+    if out.len() > 0u64 && s.cache_kind == 4u8 && s.cache_limit == limit && core.same_bytes(s.cache_query.view_of(), query) {
+        return write_out_slice(s.scratch.view_of(), mut out)
+    }
+    let hits = core.search_index_lite(s.idx, query, limit.to_u64())
+    s.scratch.clear()
+    let b = s.scratch
+    b.push_byte('[')
+    let i: u64 = 0u64
+    while i < hits.len() {
+        if i > 0u64 { b.push_byte(',') }
+        let hit = hits[i]
+        b.push_str("{\"t\":")
+        core.push_f64_compact(mut b, hit.t, 3u64)
+        b.push_str(",\"ev\":")
+        core.push_dec(mut b, hit.ev)
+        b.push_str(",\"row\":")
+        core.push_dec(mut b, hit.row)
+        b.push_str(",\"snippet\":")
+        core.push_json_bytes(mut b, hit.snippet.view_of())
+        b.push_byte('}')
+        i += 1u64
+    }
+    b.push_byte(']')
+    let ret = write_out_slice(b.view_of(), mut out)
+    s.scratch = b
+    s.cache_kind = 4u8
+    s.cache_limit = limit
+    s.cache_query.clear()
+    s.cache_query.push_bytes(query)
+    ret
+}
+
+/// Keep-alive anchor so `--emit cdylib` retains all `@export` symbols.
+@export("bc_root")
+pub fn bc_root(_flag: u32) -> u32 {
+    0x4243_5354
+}

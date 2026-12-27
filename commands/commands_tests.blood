@@ -1,0 +1,27 @@
+/// Unit tests for CLI runbook and standalone offline HTML bundler helpers.
+namespace bloodcast.commands
+
+test "build_runbook_md extracts chapters, commands, and markers" {
+    let raw = "{\"version\":2,\"width\":80,\"height\":24,\"title\":\"CI Demo\"}\n[0.1,\"o\",\"$ cargo test --release\\r\\n\"]\n[1.0,\"o\",\"ERROR: failed assertion\\r\\n\"]\n"
+    let bs = std.bytes.of_str(raw)
+    let cast = core.parse_cast(bs.view_of())?
+    let patched = core.patch_cast(cast, core.preset_config("ci"))
+    let md = build_runbook_md(patched.cast)
+    assert md.contains("# CI Demo — Runbook")
+    assert md.contains("cargo test --release")
+    assert md.contains("```sh")
+    assert md.contains("Errors & Markers")
+}
+
+test "build_bundle_html emits zero external network references and embeds gzipped payloads" {
+    let raw = "{\"version\":2,\"width\":80,\"height\":24,\"title\":\"Offline\"}\n[0.1,\"o\",\"hello\\r\\n\"]\n"
+    let bs = std.bytes.of_str(raw)
+    let html = build_bundle_html(bs.view_of(), "Offline Test", "tokyo-night", true)
+    assert html.starts_with("<!doctype html>")
+    assert html.contains("DecompressionStream('gzip')")
+    assert html.contains("JS_GZ=")
+    assert html.contains("WASM_GZ=")
+    assert html.contains("CAST_GZ=")
+    assert !html.contains("https://")
+    assert !html.contains("http://")
+}

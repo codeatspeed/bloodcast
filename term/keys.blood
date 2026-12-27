@@ -1,0 +1,105 @@
+/// What was typed, told apart from what the terminal itself sends: answers, mouse reports and arrow keys.
+/// Kitty, Ghostty and others can send any key as a code, such as `ESC [ 99 ; 5 u` for ctrl+c, once a program has asked for it.
+namespace bloodcast.term
+
+/// The key in the middle of `ESC [ ... u` or `ESC [ 27 ; ... ~`. Nothing for a key that was let go or that isn't a character.
+priv fn coded_key(b: [u8], last: u8) -> Option<u8> {
+    // Fields are split by `;`, and their parts by `:`. Only the first two parts matter.
+    let v: [u64; 6] = [0u64, 0u64, 1u64, 1u64, 0u64, 0u64]
+    let field: u64 = 0u64
+    let part: u64 = 0u64
+    let fresh = true
+    for c in b {
+        if c == ';' {
+            field += 1u64
+            part = 0u64
+            fresh = true
+        } else if c == ':' {
+            part += 1u64
+            fresh = true
+        } else if c >= '0' && c <= '9' {
+            if field < 3u64 && part < 2u64 {
+                let at = field * 2u64 + part
+                if fresh { v[at] = 0u64 }
+                fresh = false
+                if v[at] < 1000000u64 { v[at] = v[at] * 10u64 + (c - '0').to_u64() }
+            }
+        } else {
+            return .None
+        }
+    }
+    let key = v[0]
+    let held = v[2]
+    if last == '~' {
+        if key != 27u64 { return .None }
+        key = v[4]
+    } else if v[3] == 3u64 {
+        return .None
+    }
+    if held == 0u64 || key == 0u64 || key > 126u64 { return .None }
+    // 1 more than the sum of shift 1, alt 2, ctrl 4, super 8. Caps lock and num lock are 64 and 128.
+    let with = (held - 1u64) % 64u64
+    if with == 4u64 && key >= 64u64 { return .Some((key % 32u64).to_u8()) }
+    if with > 1u64 { return .None }
+    .Some(key.to_u8())
+}
+
+/// Plain keys in what arrived. `held` keeps the start of something that has not fully arrived.
+pub fn plain_keys(mut held: Vec<u8>, got: [u8]) -> Vec<u8> {
+    let b: Vec<u8> = []
+    for c in held { b.push(c) }
+    for c in got { b.push(c) }
+    held = []
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < b.len() {
+        if b[i] != 0x1bu8 {
+            out.push(b[i])
+            i += 1u64
+            continue
+        }
+        // The escape key alone.
+        if i + 1u64 >= b.len() { break }
+        let kind = b[i + 1u64]
+        let j = i + 2u64
+        let done = false
+        if kind == '[' {
+            while j < b.len() && b[j] >= 0x20u8 && b[j] < 0x40u8 { j += 1u64 }
+            if j < b.len() {
+                done = true
+                // Anything else in the middle, such as ctrl+c, is a key of its own.
+                if b[j] >= 0x40u8 {
+                    if b[j] == 'u' || b[j] == '~' {
+                        if coded_key(b.view_of()[i + 2u64..j], b[j]) is .Some(k) { out.push(k) }
+                    }
+                    j += 1u64
+                }
+            }
+        } else if kind == ']' || kind == 'P' || kind == '_' || kind == '^' {
+            // An answer, up to BEL or ESC \\.
+            while j < b.len() && b[j] >= 0x20u8 { j += 1u64 }
+            if j < b.len() && b[j] == 0x1bu8 {
+                if j + 1u64 < b.len() {
+                    done = true
+                    if b[j + 1u64] == '\\' { j += 2u64 }
+                }
+            } else if j < b.len() {
+                done = true
+                if b[j] == 7u8 { j += 1u64 }
+            }
+        } else {
+            // ESC O and a letter is an arrow or a function key, and ESC with anything else is alt and a key.
+            if kind == 'O' { j += 1u64 }
+            done = true
+        }
+        if !done {
+            while i < b.len() {
+                held.push(b[i])
+                i += 1u64
+            }
+            break
+        }
+        i = j
+    }
+    out
+}

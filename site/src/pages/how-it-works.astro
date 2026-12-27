@@ -1,0 +1,11 @@
+---
+import Typed from "../components/Typed.astro";
+import Doc from "../layouts/Doc.astro";
+import * as text from "../../../docs/how-it-works.md";
+import { html, sections } from "../scripts/text";
+const parts = sections(await html(text, "docs"));
+---
+<Doc title="How bloodcast works" description="How bloodcast finds a secret that was typed one letter at a time, jumps to any moment, and searches a recording." heading="It watches the screen" cast="demo" parts={parts}>
+  <Fragment slot="lede">Drag through a key as it is typed. No single line of the file holds it, and yet there it is on the screen.</Fragment>
+  <Typed />
+</Doc>

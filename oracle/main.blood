@@ -1,0 +1,499 @@
+/// Bloodcast torture fixture generator, differential oracle (`core/vt_lite` vs first-party `pkg/vt`),
+/// and native hard benchmark harness (VT MB/s throughput, 10 MB parse+index, search & seek latency).
+namespace bloodcast.oracle
+
+@derive(Copy, Eq)
+priv struct CanonCell {
+    is_blank: bool
+    is_tail: bool
+    cp: u32
+    fg: u32
+    bg: u32
+    attrs: u16
+}
+
+priv fn pack_vt_color(c: vt.Color) -> u32 {
+    match c {
+        .Default => core.COLOR_DEFAULT,
+        .Indexed(idx) => core.color_indexed(idx),
+        .Rgb { r, g, b } => core.color_rgb(r, g, b),
+    }
+}
+
+priv fn pack_vt_attrs(st: vt.Style) -> u16 {
+    let a: u16 = 0u16
+    if st.has_attr(vt.ATTR_BOLD) { a = a | core.ATTR_BOLD }
+    if st.has_attr(vt.ATTR_DIM) { a = a | core.ATTR_DIM }
+    if st.has_attr(vt.ATTR_ITALIC) { a = a | core.ATTR_ITALIC }
+    if st.has_attr(vt.ATTR_UNDERLINE) || !(st.underline() is .None) { a = a | core.ATTR_UNDERLINE }
+    if st.has_attr(vt.ATTR_BLINK) { a = a | core.ATTR_BLINK }
+    if st.has_attr(vt.ATTR_REVERSE) { a = a | core.ATTR_REVERSE }
+    if st.has_attr(vt.ATTR_HIDDEN) { a = a | core.ATTR_HIDDEN }
+    if st.has_attr(vt.ATTR_STRIKE) { a = a | core.ATTR_STRIKE }
+    a
+}
+
+priv fn canon_lite(c: core.VtCell) -> CanonCell {
+    let is_tail = c.width == core.WIDTH_WIDE_TAIL
+    let is_blank = !is_tail && (c.width == core.WIDTH_EMPTY || c.cp == 0u32 || c.cp == 32u32)
+    let cp = if is_blank || is_tail { 0u32 } else { c.cp }
+    CanonCell { is_blank, is_tail, cp, fg: c.fg, bg: c.bg, attrs: c.attrs }
+}
+
+priv fn canon_pkg_vt(t: vt.Terminal, r: u64, c: u64) -> CanonCell {
+    let cell = t.cell(r, c)
+    let st = t.style_at(r, c)
+    let is_tail = cell.width() is .WideTail
+    let fg = pack_vt_color(st.fg())
+    let bg = pack_vt_color(st.bg())
+    let attrs = pack_vt_attrs(st)
+    if is_tail {
+        return CanonCell { is_blank: false, is_tail: true, cp: 0u32, fg, bg, attrs }
+    }
+    match cell.content() {
+        .Empty => CanonCell { is_blank: true, is_tail: false, cp: 0u32, fg, bg, attrs },
+        .BgPalette(idx) => CanonCell { is_blank: true, is_tail: false, cp: 0u32, fg: 0u32, bg: core.color_indexed(idx), attrs: 0u16 },
+        .BgRgb { r: rr, g: gg, b: bb } => CanonCell { is_blank: true, is_tail: false, cp: 0u32, fg: 0u32, bg: core.color_rgb(rr, gg, bb), attrs: 0u16 },
+        .Scalar(cp) => {
+            if cp == 0u32 || cp == 32u32 {
+                CanonCell { is_blank: true, is_tail: false, cp: 0u32, fg, bg, attrs }
+            } else {
+                CanonCell { is_blank: false, is_tail: false, cp, fg, bg, attrs }
+            }
+        }
+        .Grapheme(_) => {
+            let g = t.grapheme_at(r, c)
+            let dec = std.text.decode_char(g, 0u64)
+            let cp = dec.c
+            if cp == 0u32 || cp == 32u32 {
+                CanonCell { is_blank: true, is_tail: false, cp: 0u32, fg, bg, attrs }
+            } else {
+                CanonCell { is_blank: false, is_tail: false, cp, fg, bg, attrs }
+            }
+        }
+    }
+}
+
+priv fn fmt_pct(num: u64, den: u64) -> str {
+    if den == 0u64 { return "100.00%" }
+    let bp = (num * 10000u64) / den
+    let ip = bp / 100u64
+    let fp = bp % 100u64
+    let b = std.bytes.Bytes.new()
+    b.push_u64(ip)
+    b.push_byte('.')
+    if fp < 10u64 { b.push_byte('0') }
+    b.push_u64(fp)
+    b.push_byte('%')
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn fmt_f64_2(v: f64) -> str {
+    let b = std.bytes.Bytes.new()
+    core.push_f64_compact(mut b, v, 2u64)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn push_event(mut out: std.bytes.Bytes, t: f64, code: str, data: str) {
+    out.push_byte('[')
+    core.push_f64_compact(mut out, t, 3u64)
+    out.push_str(", ")
+    core.push_json_str(mut out, code)
+    out.push_str(", ")
+    core.push_json_str(mut out, data)
+    out.push_str("]\n")
+}
+
+priv fn write_file(path: str, data: [u8]) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let vec: Vec<u8> = Vec.with_capacity<u8>(data.len())
+    vec.push_bytes(data)
+    std.sys.Fs.write(path, vec) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("oracle: failed writing ${path}")
+            return false
+        }
+    }
+    true
+}
+
+priv fn cmd_gen_torture(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let dir = if args.len() > 0u64 { args[0] } else { "fixtures" }
+    std.sys.Fs.make_dir_all(dir) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("oracle: failed creating ${dir}")
+            return 1u8
+        }
+    }
+
+    // 1. torture-events.cast: all v2 codes + unknown "z" + theme + extra hdr + resizes + alt + RGB + CJK/emoji + DEC
+    let e1 = std.bytes.Bytes.with_capacity(8192u64)
+    e1.push_str("{\"version\":2,\"width\":80,\"height\":24,\"title\":\"Torture Events\",\"theme\":{\"fg\":\"#c0caf5\",\"bg\":\"#1a1b26\"},\"custom_ext\":{\"flag\":true,\"ver\":9}}\n")
+    push_event(mut e1, 0.05, "o", "$ echo 'start'\r\n")
+    push_event(mut e1, 0.10, "i", "echo 'start'\r")
+    push_event(mut e1, 0.20, "o", "\x1b[38;5;208;48;5;236m256-COLOR\x1b[0m \x1b[38;2;255;10;128;48:2::10:20:30;1;3;4mRGB-TRUE\x1b[0m\r\n")
+    push_event(mut e1, 0.30, "o", "\x1b(0lqqqqk\x1b(B  你好世界🚀⚡\r\n")
+    push_event(mut e1, 0.40, "m", "before-alt")
+    push_event(mut e1, 0.50, "z", "unknown-future-event-payload")
+    push_event(mut e1, 0.60, "o", "\x1b[?1049h\x1b[2;4H\x1b[1;33mALT-SCREEN-ACTIVE\x1b[0m\x1b[?1049l")
+    push_event(mut e1, 0.70, "r", "100x30")
+    push_event(mut e1, 0.80, "o", "L1\r\nL2\r\nL3\r\nL4\r\n\x1b[2;4r\x1b[4;1H\nSCROLL-OK\x1b[r\r\n")
+    push_event(mut e1, 0.90, "r", "60x18")
+    push_event(mut e1, 1.00, "o", "After resize 60x18 DONE\r\n")
+    if !write_file("${dir}/torture-events.cast", e1.view_of()) { return 1u8 }
+
+    // 2. torture-split-secrets.cast: char-by-char ANSI-split AWS + JWT + GH + Stripe + Bearer + .env + custom
+    let e2 = std.bytes.Bytes.with_capacity(16384u64)
+    e2.push_str("{\"version\":2,\"width\":120,\"height\":24,\"title\":\"Split-ANSI Secret Torture\"}\n")
+    let aws = "AKIAIOSFODNN7EXAMPLE"
+    let jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U"
+    let gh = "ghp_1234567890abcdefghijklmnopqrstuvwxyz"
+    let ghp = "github_pat_11ABCDEFG0123456789_abcdefghijklmnop"
+    let stripe = "sk_live_51H234567890abcdefGHIJ"
+    let t: f64 = 0.05
+    push_event(mut e2, t, "o", "aws=")
+    let i: u64 = 0u64
+    while i < aws.len() {
+        t += 0.01
+        let ch = aws[i..i + 1u64]
+        let c = if i % 2u64 == 0u64 { "31" } else { "32" }
+        push_event(mut e2, t, "o", "\x1b[${c}m${ch}\x1b[0m")
+        i += 1u64
+    }
+    t += 0.1
+    push_event(mut e2, t, "o", "\r\njwt=")
+    i = 0u64
+    while i < jwt.len() {
+        t += 0.005
+        let ch = jwt[i..i + 1u64]
+        push_event(mut e2, t, "o", "\x1b[38;2;200;100;50m${ch}\x1b[0m")
+        i += 1u64
+    }
+    t += 0.1
+    push_event(mut e2, t, "o", "\r\nGH=${gh}\r\nPAT=${ghp}\r\nSTRIPE=${stripe}\r\n")
+    push_event(mut e2, t + 0.1, "o", "Bearer eyAbCdEfGhIjKlMnOpQrStUvWxYz\r\nAPI_KEY=env_leak_987654321\r\ncustom=BLOODCAST_SECRET_42\r\n")
+    push_event(mut e2, t + 0.2, "i", "BLOODCAST_SECRET_42\r")
+    if !write_file("${dir}/torture-split-secrets.cast", e2.view_of()) { return 1u8 }
+
+    // 3. stress-10mb.cast: >= 10 MiB, >= 100,000 events simulating a 45-minute (2700s) CI/agent session
+    let target_events: u64 = 102000u64
+    let spinners: [str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+    let s3 = std.bytes.Bytes.with_capacity(12_000_000u64)
+    s3.push_str("{\"version\":2,\"width\":120,\"height\":36,\"title\":\"45m CI/Agent Stress Run\"}\n")
+    let st: f64 = 0.0
+    let dt: f64 = 2700.0 / target_events.to_f64()
+    i = 0u64
+    while i < target_events {
+        st += dt
+        let modv = i % 500u64
+        if i == 10450u64 {
+            s3.push_byte('[')
+            core.push_f64_compact(mut s3, st, 4u64)
+            s3.push_str(", \"o\", \"\\r\\nexport AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE\\r\\n\"]\n")
+        } else if modv < 390u64 {
+            let sp = spinners[i % 10u64]
+            s3.push_byte('[')
+            core.push_f64_compact(mut s3, st, 4u64)
+            s3.push_str(", \"o\", \"\\r\\u001b[36m")
+            s3.push_str(sp)
+            s3.push_str("\\u001b[0m Thinking... compiling shard ")
+            s3.push_u64(i)
+            s3.push_str(" [####################------] 76% latency=12ms cache=hit\"]\n")
+        } else if i % 5000u64 == 2400u64 {
+            s3.push_byte('[')
+            core.push_f64_compact(mut s3, st, 4u64)
+            s3.push_str(", \"o\", \"\\r\\n\\u001b[38;2;239;68;68mPANIC: index out of bounds in worker_")
+            s3.push_u64(i)
+            s3.push_str("\\u001b[0m\\r\\n\"]\n")
+        } else if i % 2500u64 == 900u64 {
+            s3.push_byte('[')
+            core.push_f64_compact(mut s3, st, 4u64)
+            s3.push_str(", \"o\", \"\\r\\n$ cargo test --release --shard ")
+            s3.push_u64(i / 2500u64)
+            s3.push_str("\\r\\nERROR: timeout waiting for replica db_")
+            s3.push_u64(i)
+            s3.push_str("\\r\\n\"]\n")
+        } else {
+            s3.push_byte('[')
+            core.push_f64_compact(mut s3, st, 4u64)
+            s3.push_str(", \"o\", \"\\u001b[32mINFO\\u001b[0m worker=shard_")
+            s3.push_u64(i)
+            s3.push_str(" processed batch=4096 bytes=1048576 ok=true\\r\\n\"]\n")
+        }
+        i += 1u64
+    }
+    if !write_file("${dir}/stress-10mb.cast", s3.view_of()) { return 1u8 }
+    std.sys.Stdio.eprintln("generated torture-events.cast (${e1.len()} B), torture-split-secrets.cast (${e2.len()} B), stress-10mb.cast (${s3.len()} B, ${target_events} events)")
+    0u8
+}
+
+priv fn compare_grid(
+    lite: core.VtTerm,
+    full: vt.Terminal,
+    label: str,
+    cp_name: str,
+    mut total_cells: u64,
+    mut text_ok: u64,
+    mut style_ok: u64,
+    mut full_ok: u64,
+    mut shown_diffs: u64,
+) needs { std.sys.Stdio } {
+    let rows = full.rows()
+    let cols = full.cols()
+    let r: u64 = 0u64
+    while r < rows {
+        let c: u64 = 0u64
+        while c < cols {
+            let a = canon_lite(lite.cell_at(r, c))
+            let b = canon_pkg_vt(full, r, c)
+            total_cells += 1u64
+            let tm = a.is_blank == b.is_blank && a.is_tail == b.is_tail && a.cp == b.cp
+            let sm = a.fg == b.fg && a.bg == b.bg && a.attrs == b.attrs
+            if tm { text_ok += 1u64 }
+            if sm { style_ok += 1u64 }
+            if tm && sm {
+                full_ok += 1u64
+            } else if shown_diffs < 5u64 {
+                shown_diffs += 1u64
+                std.sys.Stdio.eprintln("  DIFF ${label}@${cp_name} (${r},${c}): lite=(b=${a.is_blank},t=${a.is_tail},cp=${a.cp},fg=${a.fg},bg=${a.bg},at=${a.attrs}) vt=(b=${b.is_blank},t=${b.is_tail},cp=${b.cp},fg=${b.fg},bg=${b.bg},at=${b.attrs})")
+            }
+            c += 1u64
+        }
+        r += 1u64
+    }
+}
+
+priv fn cmd_diff(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() == 0u64 {
+        std.sys.Stdio.eprintln("usage: bloodcast-oracle diff <file1.cast> [file2.cast ...]")
+        return 2u8
+    }
+    let agg_cells: u64 = 0u64
+    let agg_text: u64 = 0u64
+    let agg_style: u64 = 0u64
+    let agg_full: u64 = 0u64
+    std.sys.Stdio.eprintln("=== Differential Oracle Gate: core/vt_lite vs first-party pkg/vt ===")
+    for path in args {
+        let raw = std.sys.Fs.read(path) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("oracle: failed reading ${path}")
+                return 1u8
+            }
+        }
+        let .Some(lc) = core.parse_cast_lite(raw.view_of()) else {
+            std.sys.Stdio.eprintln("oracle: invalid cast ${path}")
+            return 1u8
+        }
+        let n = lc.events.len()
+        let lite = core.VtTerm.new(lc.height, lc.width)
+        let cfg = vt.Config {
+            size: vt.GridSize { rows: lc.height, cols: lc.width },
+            scrollback: .Disabled,
+            color_scheme: .Dark,
+        }
+        let full = vt.Terminal.with_config(cfg)
+        let total_cells: u64 = 0u64
+        let text_ok: u64 = 0u64
+        let style_ok: u64 = 0u64
+        let full_ok: u64 = 0u64
+        let shown_diffs: u64 = 0u64
+        let checkpoints: u64 = 0u64
+        let prev_alt = false
+        let i: u64 = 0u64
+        while i < n {
+            let ev = lc.events[i]
+            let did_resize = false
+            if ev.code == 'o' {
+                let dv = ev.data.view_of()
+                lite.feed(dv)
+                full.feed(dv)
+            } else if ev.code == 'r' {
+                if core.parse_resize_bytes(ev.data.view_of()) is .Some(dims) {
+                    lite.resize(dims.1, dims.0)
+                    full.resize(dims.1, dims.0)
+                    did_resize = true
+                }
+            }
+            let pct_hit = (n >= 5u64) && (i + 1u64 == n / 5u64 || i + 1u64 == (n * 2u64) / 5u64 || i + 1u64 == (n * 3u64) / 5u64 || i + 1u64 == (n * 4u64) / 5u64)
+            let alt_chg = lite.in_alt != prev_alt || full.is_alt_screen() != prev_alt
+            let is_last = i + 1u64 == n
+            if did_resize || pct_hit || alt_chg || is_last {
+                checkpoints += 1u64
+                compare_grid(lite, full, path, "${i + 1u64}/${n}", mut total_cells, mut text_ok, mut style_ok, mut full_ok, mut shown_diffs)
+                prev_alt = full.is_alt_screen()
+            }
+            i += 1u64
+        }
+        agg_cells += total_cells
+        agg_text += text_ok
+        agg_style += style_ok
+        agg_full += full_ok
+        std.sys.Stdio.eprintln("  ${path}: events=${n} ckpts=${checkpoints} cells=${total_cells} text=${fmt_pct(text_ok, total_cells)} style=${fmt_pct(style_ok, total_cells)} full=${fmt_pct(full_ok, total_cells)}")
+    }
+    std.sys.Stdio.eprintln("AGGREGATE: cells=${agg_cells} text=${fmt_pct(agg_text, agg_cells)} style=${fmt_pct(agg_style, agg_cells)} full=${fmt_pct(agg_full, agg_cells)}")
+    0u8
+}
+
+priv fn sort_u64(mut xs: Vec<u64>) {
+    let n = xs.len()
+    let i: u64 = 1u64
+    while i < n {
+        let v = xs[i]
+        let j = i
+        while j > 0u64 && xs[j - 1u64] > v {
+            xs[j] = xs[j - 1u64]
+            j -= 1u64
+        }
+        xs[j] = v
+        i += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn lcg_next(x: u64) -> u64 {
+    x * 6364136223846793005u64 + 1442695040888963407u64
+}
+
+priv fn cmd_bench(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() == 0u64 {
+        std.sys.Stdio.eprintln("usage: bloodcast-oracle bench <stress-10mb.cast>")
+        return 2u8
+    }
+    let path = args[0]
+    let raw = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("oracle: failed reading ${path}")
+            return 1u8
+        }
+    }
+    let file_bytes = raw.len()
+    let .Some(lc0) = core.parse_cast_lite(raw.view_of()) else {
+        std.sys.Stdio.eprintln("oracle: invalid cast ${path}")
+        return 1u8
+    }
+    // Concatenate raw "o" bytes for pure VT throughput measurement
+    let out_stream = std.bytes.Bytes.with_capacity(file_bytes)
+    for ev in lc0.events {
+        if ev.code == 'o' { out_stream.push_bytes(ev.data.view_of()) }
+    }
+    let stream_v = out_stream.view_of()
+    let stream_bytes = stream_v.len()
+    std.sys.Stdio.eprintln("=== Native Hard Benchmarks (${path}: ${file_bytes} B, ${lc0.events.len()} events, ${stream_bytes} B raw VT) ===")
+
+    // 1a. First-party pkg/vt throughput (MB/s)
+    let vt_passes: u64 = 8u64
+    let t0 = std.perf.now_ns()
+    let p: u64 = 0u64
+    while p < vt_passes {
+        let cfg = vt.Config {
+            size: vt.GridSize { rows: lc0.height, cols: lc0.width },
+            scrollback: .Disabled,
+            color_scheme: .Dark,
+        }
+        let t = vt.Terminal.with_config(cfg)
+        t.feed(stream_v)
+        p += 1u64
+    }
+    let dt_vt = std.perf.now_ns() - t0
+    let vt_mb_s = (stream_bytes * vt_passes).to_f64() / 1_048_576.0 / (dt_vt.to_f64() / 1e9)
+    std.sys.Stdio.eprintln("1a. Native pkg/vt throughput     : ${fmt_f64_2(vt_mb_s)} MB/s (${vt_passes} passes, ${dt_vt / 1_000_000u64} ms)")
+
+    // 1b. core/vt_lite native throughput (MB/s)
+    let t1 = std.perf.now_ns()
+    p = 0u64
+    while p < vt_passes {
+        let tl = core.VtTerm.new(lc0.height, lc0.width)
+        tl.feed(stream_v)
+        p += 1u64
+    }
+    let dt_lite = std.perf.now_ns() - t1
+    let lite_mb_s = (stream_bytes * vt_passes).to_f64() / 1_048_576.0 / (dt_lite.to_f64() / 1e9)
+    std.sys.Stdio.eprintln("1b. Native core/vt_lite throughpt: ${fmt_f64_2(lite_mb_s)} MB/s (${vt_passes} passes, ${dt_lite / 1_000_000u64} ms)")
+
+    // 2. 10 MB parse + index time (5 runs, report min & median)
+    let idx_ns: Vec<u64> = []
+    let r: u64 = 0u64
+    while r < 5u64 {
+        let ts = std.perf.now_ns()
+        let .Some(lc) = core.parse_cast_lite(raw.view_of()) else { return 1u8 }
+        let idx = core.build_index_lite(lc)
+        let el = std.perf.now_ns() - ts
+        if idx.keyframes.len() == 0u64 { return 1u8 }
+        idx_ns.push(el)
+        r += 1u64
+    }
+    sort_u64(mut idx_ns)
+    std.sys.Stdio.eprintln("2.  10 MB parse+index (5 runs)   : min=${fmt_f64_2(idx_ns[0].to_f64() / 1e6)} ms, median=${fmt_f64_2(idx_ns[2].to_f64() / 1e6)} ms, max=${fmt_f64_2(idx_ns[4].to_f64() / 1e6)} ms")
+
+    // Keep index warm for search & seek latencies
+    let idx_main = core.build_index_lite(lc0)
+    std.sys.Stdio.eprintln("    Index stats                  : keyframes=${idx_main.keyframes.len()}, indexed_lines=${idx_main.lines.len()}, duration=${fmt_f64_2(idx_main.duration)}s")
+
+    // 3. Fuzzy search latency (25 queries)
+    let queries: [str; 10] = ["PANIC", "index out", "timeout", "cargo test", "worker_2400", "Thinking", "ERROR", "compiling", "shard_42", "batch=4096"]
+    let s_ns: Vec<u64> = []
+    let hits_total: u64 = 0u64
+    let qi: u64 = 0u64
+    while qi < 25u64 {
+        let qb = std.bytes.of_str(queries[qi % 10u64])
+        let ts = std.perf.now_ns()
+        let hits = core.search_index_lite(idx_main, qb.view_of(), 20u64)
+        let el = std.perf.now_ns() - ts
+        hits_total += hits.len()
+        s_ns.push(el)
+        qi += 1u64
+    }
+    sort_u64(mut s_ns)
+    std.sys.Stdio.eprintln("3.  Fuzzy search (25 queries)    : min=${s_ns[0] / 1000u64} us, median=${s_ns[12] / 1000u64} us (${fmt_f64_2(s_ns[12].to_f64() / 1e6)} ms), p95=${s_ns[23] / 1000u64} us (hits=${hits_total})")
+
+    // 4. Random-access seek latency (50 random timestamps)
+    let k_ns: Vec<u64> = []
+    let rng: u64 = 0x1234_5678_9ABC_DEF0u64
+    let si: u64 = 0u64
+    let checksum: u64 = 0u64
+    while si < 50u64 {
+        rng = lcg_next(rng)
+        let frac = (rng % 10000u64).to_f64() / 10000.0
+        let target = frac * idx_main.duration
+        let ts = std.perf.now_ns()
+        let (term, ev_i) = core.seek_time_lite(lc0, idx_main, target)
+        let el = std.perf.now_ns() - ts
+        checksum += ev_i + term.cursor_row()
+        k_ns.push(el)
+        si += 1u64
+    }
+    sort_u64(mut k_ns)
+    std.sys.Stdio.eprintln("4.  Random-access seek (50x)     : min=${k_ns[0] / 1000u64} us, median=${k_ns[25] / 1000u64} us (${fmt_f64_2(k_ns[25].to_f64() / 1e6)} ms), p95=${k_ns[47] / 1000u64} us (chk=${checksum})")
+
+    // 5. Full CI patch & stasis compression receipt on 10 MB fixture (first 15k? no, full 10 MB!)
+    let cast_full = core.parse_cast(raw.view_of()) catch {
+        core.CastError { .. } => {
+            std.sys.Stdio.eprintln("oracle: parse_cast failed on stress fixture")
+            return 1u8
+        }
+    }
+    let tp = std.perf.now_ns()
+    let pres = core.patch_cast(cast_full, core.preset_config("ci"))
+    let dt_p = std.perf.now_ns() - tp
+    let ratio = if pres.new_duration > 0.0 { pres.orig_duration / pres.new_duration } else { 0.0 }
+    std.sys.Stdio.eprintln("5.  10 MB CI patch+stasis        : ${fmt_f64_2(pres.orig_duration)}s -> ${fmt_f64_2(pres.new_duration)}s (${fmt_f64_2(ratio)}x), scrubs=${pres.scrub_count}, markers=${pres.cast.header.bloodcast.markers.len()}, ${dt_p / 1_000_000u64} ms")
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() == 0u64 {
+            std.sys.Stdio.eprintln("usage: bloodcast-oracle <gen-torture|diff|bench> ...")
+            return 2u8
+        }
+        let sub = args[0]
+        let rest = args.view_of()[1..args.len()]
+        if sub == "gen-torture" { cmd_gen_torture(rest) }
+        else if sub == "diff" { cmd_diff(rest) }
+        else if sub == "bench" { cmd_bench(rest) }
+        else {
+            std.sys.Stdio.eprintln("oracle: unknown subcommand ${sub}")
+            2u8
+        }
+    }
+}

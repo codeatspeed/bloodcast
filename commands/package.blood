@@ -1,0 +1,5 @@
+Package {
+    name: "commands"
+    src: "."
+    deps: [Dep { name: "core" }]
+}

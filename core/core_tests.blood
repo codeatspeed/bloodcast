@@ -1,0 +1,543 @@
+/// Comprehensive unit & adversarial tests for Milestone 1 pure-Blood core engine.
+namespace core
+
+test "cast v2 roundtrip preserves all event codes, theme, unknown fields, and manifest" {
+    let raw = "{\"version\":2,\"width\":100,\"height\":30,\"timestamp\":1700000000,\"title\":\"demo\",\"env\":{\"TERM\":\"xterm-256color\"},\"theme\":{\"fg\":\"#c0caf5\",\"bg\":\"#1a1b26\",\"palette\":\"#000:#f00\"},\"future_obj\":{\"nested\":[1,2]},\"bloodcast\":{\"version\":1,\"preset\":\"tutorial\",\"chapters\":[[0,\"Start\"],[2.5,\"Run\"]],\"markers\":[{\"t\":1.5,\"kind\":\"error\",\"label\":\"BOOM\",\"color\":\"#ef4444\"}],\"commands\":[{\"t\":0.5,\"cmd\":\"cargo test\"}],\"rules\":{\"collapse_stasis_ms\":1500,\"stasis_speed\":12}}}\n[0.1,\"o\",\"hello\\r\\n\"]\n[0.5,\"i\",\"ls\\r\"]\n[1.0,\"m\",\"mark1\"]\n[1.2,\"r\",\"120x40\"]\n[1.5,\"x\",\"custom-future\"]\n"
+    let bs = std.bytes.of_str(raw)
+    let cast = parse_cast(bs.view_of())?
+    assert cast.header.version == 2u64
+    assert cast.header.width == 100u64
+    assert cast.header.height == 30u64
+    assert cast.header.title == "demo"
+    assert cast.header.theme.present
+    assert cast.header.theme.fg == "#c0caf5"
+    assert cast.header.extra.len() == 1u64
+    assert cast.header.bloodcast.present
+    assert cast.header.bloodcast.preset == "tutorial"
+    assert cast.header.bloodcast.chapters.len() == 2u64
+    assert cast.events.len() == 5u64
+    assert cast.events[4].code == "x"
+    assert cast.events[4].data == "custom-future"
+
+    let out = write_cast(cast)
+    let reparsed = parse_cast(out.view_of())?
+    assert reparsed.header.title == "demo"
+    assert reparsed.header.extra.len() == 1u64
+    assert reparsed.header.bloodcast.commands[0].cmd == "cargo test"
+    assert reparsed.events.len() == 5u64
+    assert reparsed.events[3].code == "r"
+    assert reparsed.events[4].code == "x"
+}
+
+test "vt_lite SGR RGB, colon syntax, alt screen, scroll region, resize, wide glyphs, DEC graphics" {
+    let t = VtTerm.new(24u64, 80u64)
+    t.feed_str("primary line\r\n")
+    t.feed_str("\x1b[38;2;255;10;20;48:2::1:2:3;1mRGB\x1b[0m ")
+    t.feed_str("\x1b(0lqqk\x1b(B\r\n")
+    t.feed_str("你好🚀OK")
+    assert t.row_text(0u64) == "primary line"
+    let rgb = t.cell_at(1u64, 0u64)
+    assert rgb.cp == 82u32
+    assert rgb.fg == color_rgb(255u8, 10u8, 20u8)
+    assert rgb.bg == color_rgb(1u8, 2u8, 3u8)
+    assert (rgb.attrs & ATTR_BOLD) != 0u16
+    assert t.cell_at(1u64, 4u64).cp == 0x250Cu32
+    assert t.cell_at(2u64, 0u64).width == WIDTH_WIDE_HEAD
+    assert t.cell_at(2u64, 1u64).width == WIDTH_WIDE_TAIL
+    assert t.cell_at(2u64, 6u64).cp == 79u32
+
+    // Alt screen enter and restore
+    t.feed_str("\x1b[?1049h\x1b[2;3HALT")
+    assert t.in_alt
+    assert t.row_text(1u64) == "  ALT"
+    assert t.row_text(0u64) == ""
+    t.feed_str("\x1b[?1049l")
+    assert !t.in_alt
+    assert t.row_text(0u64) == "primary line"
+
+    // Scroll region DECSTBM
+    let ts = VtTerm.new(6u64, 20u64)
+    ts.feed_str("L0\r\nL1\r\nL2\r\nL3\r\nL4\r\nL5")
+    ts.feed_str("\x1b[2;4r\x1b[4;1H\nNEW")
+    assert ts.row_text(0u64) == "L0"
+    assert ts.row_text(1u64) == "L2"
+    assert ts.row_text(2u64) == "L3"
+    assert ts.row_text(3u64) == "NEW"
+    assert ts.row_text(4u64) == "L4"
+    assert ts.row_text(5u64) == "L5"
+
+    // Resize narrows and preserves row content
+    t.resize(12u64, 40u64)
+    assert t.rows() == 12u64
+    assert t.cols() == 40u64
+    assert t.row_text(0u64) == "primary line"
+}
+
+test "replay keyframer seek matches linear replay and fuzzy search ignores ANSI" {
+    let events: Vec<CastEvent> = []
+    let t: f64 = 0.0
+    let i: u64 = 0u64
+    while i < 40u64 {
+        t += 0.25
+        let msg = if i == 18u64 {
+            "\x1b[38;2;239;68;68mPANIC: index out of bounds\x1b[0m\r\n"
+        } else {
+            "step line ${i}\r\n"
+        }
+        events.push(CastEvent { t, code: "o", data: msg })
+        i += 1u64
+    }
+    let cast = CastFile { header: CastHeader { width: 80u64, height: 24u64 }, events }
+    let idx = build_index(cast)
+    assert idx.keyframes.len() >= 3u64
+
+    let (seek_t, _) = seek_to_time(cast, idx, 5.5)
+    let linear = VtTerm.new(24u64, 80u64)
+    for ev in cast.events {
+        if ev.t <= 5.5 && ev.code == "o" { linear.feed_str(ev.data) }
+    }
+    assert seek_t.plain_text() == linear.plain_text()
+
+    let hits = search_index(idx, "pnc idx", 5u64)
+    assert hits.len() >= 1u64
+    assert hits[0].snippet.contains("PANIC: index out of bounds")
+    // Verify no ESC bytes leaked into search snippets
+    assert !hits[0].snippet.contains("\x1b")
+}
+
+test "scrub split-ANSI secret torture test leaves zero secret bytes" {
+    let aws = "AKIAIOSFODNN7EXAMPLE"
+    let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U"
+    let gh = "ghp_1234567890abcdefghijklmnopqrstuvwxyz"
+    let stripe = "sk_live_51H234567890abcdefGHIJ"
+    let events: Vec<CastEvent> = []
+    let t: f64 = 0.0
+    events.push(CastEvent { t: 0.0, code: "o", data: "aws=" })
+    let i: u64 = 0u64
+    while i < aws.len() {
+        t += 0.02
+        let ch = aws[i..i + 1u64]
+        let color = if i % 2u64 == 0u64 { "31" } else { "32" }
+        events.push(CastEvent { t, code: "o", data: "\x1b[${color}m${ch}\x1b[0m" })
+        i += 1u64
+    }
+    events.push(CastEvent { t: t + 0.1, code: "o", data: "\r\ntok=" })
+    t += 0.1
+    i = 0u64
+    while i < jwt.len() {
+        t += 0.01
+        let ch = jwt[i..i + 1u64]
+        events.push(CastEvent { t, code: "o", data: "\x1b[38;2;200;100;50m${ch}\x1b[0m" })
+        i += 1u64
+    }
+    events.push(CastEvent { t: t + 0.1, code: "o", data: "\r\nGH=${gh}\r\nSTRIPE=${stripe}\r\nAPI_KEY=supersecretvalue123\r\nMY_CUSTOM_FLAG\r\n" })
+    events.push(CastEvent { t: t + 0.2, code: "o", data: "Bearer eyAbCdEfGhIjKlMnOpQrStUvWxYz\r\n" })
+    events.push(CastEvent { t: t + 0.3, code: "i", data: "MY_CUSTOM_FLAG\r" })
+
+    let cast = CastFile { header: CastHeader { width: 120u64, height: 24u64 }, events }
+    let opts = ScrubOptions {
+        scrub_secrets: true,
+        scrub_pii: true,
+        scrub_high_entropy: false,
+        custom_strings: ["MY_CUSTOM_FLAG"],
+    }
+    let (cleaned, report) = scrub_cast(cast, opts)
+    assert report.redactions >= 6u64
+    let serialized = std.text.from_utf8_lossy(write_cast(cleaned).view_of())
+    assert !serialized.contains("AKIAIOSFODNN7EXAMPLE")
+    assert !serialized.contains("IOSFODNN7EXAMPLE")
+    assert !serialized.contains("dozjgNryP4J3jVmNHl0w5N")
+    assert !serialized.contains("ghp_1234567890")
+    assert !serialized.contains("sk_live_51H234567890")
+    assert !serialized.contains("supersecretvalue123")
+    assert !serialized.contains("eyAbCdEfGhIjKlMnOpQrStUvWxYz")
+    assert !serialized.contains("MY_CUSTOM_FLAG")
+    assert serialized.contains("REDACTED")
+
+    // Verify rendered VT grid preserves layout and displays [REDACTED]
+    let term = VtTerm.new(24u64, 120u64)
+    for ev in cleaned.events {
+        if ev.code == "o" { term.feed_str(ev.data) }
+    }
+    assert term.row_text(0u64).starts_with("aws=[REDACTED]")
+    assert term.row_text(1u64).starts_with("tok=[REDACTED]")
+}
+
+test "speed compresses braille spinner stasis and remaps timestamps monotonically" {
+    let spinners: [str; 4] = ["⠋", "⠙", "⠹", "⠸"]
+    let events: Vec<CastEvent> = []
+    let t: f64 = 0.0
+    events.push(CastEvent { t: 0.1, code: "o", data: "$ cargo build\r\n" })
+    t = 0.2
+    let i: u64 = 0u64
+    while i < 60u64 {
+        t += 0.1
+        let sp = spinners[i % 4u64]
+        events.push(CastEvent { t, code: "o", data: "\r${sp} Thinking..." })
+        i += 1u64
+    }
+    // 6s spinner + 10s idle pause
+    events.push(CastEvent { t: t + 10.0, code: "o", data: "\r\nDone!\r\n" })
+    let cast = CastFile { header: CastHeader { width: 80u64, height: 24u64 }, events }
+    let orig_d = cast_duration(cast)
+    let (comp, tm) = compress_stasis(cast, SpeedOptions { collapse_stasis_ms: 1000u64, stasis_speed: 10.0 })
+    let new_d = cast_duration(comp)
+    assert new_d < orig_d * 0.3
+    let prev: f64 = -1.0
+    for ev in comp.events {
+        assert ev.t >= prev
+        prev = ev.t
+    }
+    assert remap_time(tm, orig_d) <= new_d + 0.001
+}
+
+test "all 6 presets patch cleanly and SVG renders all 5 themes with a title" {
+    let events: Vec<CastEvent> = [
+        CastEvent { t: 0.2, code: "o", data: "$ nmap -sV 10.20.30.40\r\n" },
+        CastEvent { t: 1.0, code: "o", data: "HTTP/1.1 500 Internal Server Error\r\n" },
+        CastEvent { t: 1.5, code: "o", data: "Tool Call: edit_file src/main.blood\r\n" },
+        CastEvent { t: 2.0, code: "o", data: "ERROR: PANIC boom\r\n" },
+    ]
+    let base = CastFile { header: CastHeader { width: 80u64, height: 24u64, title: "Demo" }, events }
+    let names: [str; 6] = ["tutorial", "ci", "incident", "agent", "sec", "demo"]
+    for name in names {
+        let cfg = preset_config(name)
+        let res = patch_cast(base, cfg)
+        assert res.cast.header.bloodcast.present
+        assert res.cast.header.bloodcast.preset == name
+        assert res.cast.header.bloodcast.commands.len() >= 1u64
+        if name == "ci" { assert res.cast.header.bloodcast.markers.len() >= 1u64 }
+        if name == "agent" { assert res.cast.header.bloodcast.markers.len() >= 2u64 }
+        if name == "sec" {
+            let s = std.text.from_utf8_lossy(write_cast(res.cast).view_of())
+            assert !s.contains("10.20.30.40")
+        }
+    }
+
+    let term = VtTerm.new(10u64, 40u64)
+    term.feed_str("\x1b[38;2;122;162;247mBloodcast <OK>&\x1b[0m")
+    let themes: [str; 5] = ["pulse", "tokyo-night", "catppuccin", "gruvbox", "dracula"]
+    for th in themes {
+        let svg = render_svg(term, CastTheme {}, false, SvgOptions { theme: th.clone(), chrome: true, title: "Test" })
+        assert svg.starts_with("<svg ")
+        assert svg.contains(">Test</text>")
+        assert svg.contains("Bloodcast &lt;OK&gt;&amp;")
+        assert svg.ends_with("</svg>")
+    }
+}
+
+test "player_lite parse, keyframe seek, and byte-native fuzzy search match full core" {
+    let raw = "{\"version\":2,\"width\":90,\"height\":24,\"title\":\"LiteTest\",\"bloodcast\":{\"version\":1,\"preset\":\"ci\"}}\n[0.1,\"o\",\"$ cargo test\\r\\n\"]\n[0.5,\"o\",\"\\u001b[38;2;255;0;0mPANIC: lite boom\\u001b[0m\\r\\n\"]\n[1.0,\"i\",\"q\"]\n[2.5,\"r\",\"100x30\"]\n[3.0,\"o\",\"你好🚀done\\r\\n\"]\n"
+    let bs = std.bytes.of_str(raw)
+    let .Some(lc) = parse_cast_lite(bs.view_of()) else { fail std.NotFound {} }
+    let full = parse_cast(bs.view_of())?
+    assert lc.width == 90u64
+    assert lc.height == 24u64
+    assert lc.events.len() == full.events.len()
+    let lidx = build_index_lite(lc)
+    let fidx = build_index(full)
+    let (lterm, lev) = seek_time_lite(lc, lidx, 3.0)
+    let (fterm, fev) = seek_to_time(full, fidx, 3.0)
+    assert lev == fev
+    assert lterm.rows() == fterm.rows()
+    assert lterm.cols() == fterm.cols()
+    assert lterm.plain_text() == fterm.plain_text()
+    let leterm = seek_event_lite(lc, lidx, 2u64)
+    assert leterm.row_text(1u64) == "PANIC: lite boom"
+    let q = std.bytes.of_str("pnc bm")
+    let hits = search_index_lite(lidx, q.view_of(), 5u64)
+    assert hits.len() >= 1u64
+    let sn = std.text.from_utf8_lossy(hits[0].snippet.view_of())
+    assert sn.contains("PANIC: lite boom")
+}
+
+priv fn cast_of(cols: u64, events: Vec<CastEvent>) -> CastFile {
+    CastFile { header: CastHeader { width: cols, height: 24u64 }, events: events.clone() }
+}
+
+priv fn scrubbed(cast: CastFile) -> str {
+    let (out, _) = scrub_cast(cast, ScrubOptions {})
+    std.text.from_utf8_lossy(write_cast(out).view_of())
+}
+
+test "scrub finds secrets that leave the screen within one event" {
+    let key = "AKIAIOSFODNN7EXAMPLE"
+    let logs: str = ""
+    let i: u64 = 0u64
+    while i < 40u64 { logs.push("log\r\n"); i += 1u64 }
+    let cases: [str; 5] = [
+        "key ${key}\r\n${logs}",
+        "key ${key}\r\n\x1b[2J\x1b[Hdone",
+        "key ${key}\r\x1b[Kdone\r\n",
+        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx ${key}\r\n",
+        "\x1b]0;${key}\x07hi\r\n",
+    ]
+    for c in cases {
+        let out = scrubbed(cast_of(40u64, [CastEvent { t: 1.0, code: "o", data: c.clone() }]))
+        assert !out.contains(key)
+        assert out.contains("[REDACTED]")
+    }
+}
+
+test "scrub covers keystrokes, markers, titles and environment" {
+    let key = "AKIAIOSFODNN7EXAMPLE"
+    let events: Vec<CastEvent> = [CastEvent { t: 0.5, code: "m", data: "key ${key}" }]
+    let i: u64 = 0u64
+    while i < key.len() {
+        events.push(CastEvent { t: 1.0, code: "i", data: key[i..i + 1u64].clone() })
+        i += 1u64
+    }
+    events.push(CastEvent { t: 2.0, code: "o", data: "[sudo] password for me: " })
+    events.push(CastEvent { t: 2.5, code: "i", data: "correcthorse\r" })
+    let cast = cast_of(80u64, events)
+    cast.header.has_title = true
+    cast.header.title = "run ${key}"
+    cast.header.env = [KvStr { key: "MY_TOKEN", value: "abcdef123456" }]
+    cast.header.extra = [KvStr { key: "meta", value: "{\"note\":\"a\\n${key}\",\"password\":\"pw123456\"}" }]
+    let (out, _) = scrub_cast(cast, ScrubOptions {})
+    let typed: str = ""
+    for e in out.events { if e.code == "i" { typed.push(e.data) } }
+    assert !typed.contains(key)
+    let text = std.text.from_utf8_lossy(write_cast(out).view_of())
+    assert !text.contains(key)
+    assert !text.contains("correcthorse")
+    assert !text.contains("abcdef123456")
+    assert !text.contains("pw123456")
+    let again = std.bytes.of_str(text)
+    let back = parse_cast(again.view_of())?
+    assert back.header.title == "run [REDACTED]"
+}
+
+test "scrub covers a key that the shell redraws on every keystroke" {
+    let key = "ghp_1234567890abcdefghijklmnopqrstuvwxyz"
+    let events: Vec<CastEvent> = []
+    let i: u64 = 1u64
+    while i <= key.len() {
+        events.push(CastEvent { t: i.to_f64(), code: "o", data: "\r\x1b[K$ x=${key[0u64..i]}" })
+        i += 1u64
+    }
+    assert !scrubbed(cast_of(80u64, events)).contains("ghp_1234")
+}
+
+test "search finds every printed line, not only keyframes" {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("{\"version\":2,\"width\":80,\"height\":24}\n")
+    let i: u64 = 0u64
+    while i < 100u64 {
+        raw.push_str("[1.${i + 100u64},\"o\",\"line-${i + 100u64} data\\r\\n\"]\n")
+        i += 1u64
+    }
+    let .Some(lc) = parse_cast_lite(raw.view_of()) else { fail std.NotFound {} }
+    let idx = build_index_lite(lc)
+    i = 0u64
+    while i < 100u64 {
+        let want = "line-${i + 100u64}"
+        let q = std.bytes.of_str(want)
+        let hits = search_index_lite(idx, q.view_of(), 5u64)
+        assert hits.len() > 0u64
+        let term = seek_event_lite(lc, idx, hits[0].ev)
+        assert term.row_text(hits[0].row).contains(want)
+        i += 1u64
+    }
+}
+
+test "commands are read once, from finished prompt lines" {
+    let events: Vec<CastEvent> = [CastEvent { t: 0.0, code: "o", data: "~/dev $ " }]
+    let cmd = "cargo test"
+    let i: u64 = 0u64
+    while i < cmd.len() {
+        events.push(CastEvent { t: 1.0 + i.to_f64() / 10.0, code: "o", data: cmd[i..i + 1u64].clone() })
+        i += 1u64
+    }
+    events.push(CastEvent { t: 3.0, code: "o", data: "\r\n 76% done\r\nok\r\n~/dev $ " })
+    let res = patch_cast(cast_of(80u64, events), preset_config("ci"))
+    assert res.cast.header.bloodcast.commands.len() == 1u64
+    assert res.cast.header.bloodcast.commands[0].cmd == "cargo test"
+    let prompts: [str; 5] = ["$ ls -la", "me@host:~/x$ ls -la", "[me@host x]$ ls -la", "➜  x git:(main) ✗ ls -la", "> ls -la"]
+    for p in prompts { assert (extract_prompt_cmd(p) ?? "") == "ls -la" }
+    let not: [str; 4] = ["it costs $ 5 now", "76% done", "# A heading", "> Quoted text"]
+    for p in not { assert extract_prompt_cmd(p).is_none() }
+}
+
+test "custom markers are regexes, and a broken one matches as text" {
+    let events: Vec<CastEvent> = [CastEvent { t: 1.0, code: "o", data: "12 passed\r\nodd (text\r\n" }]
+    let cfg = preset_config("ci")
+    cfg.custom_markers = [
+        CustomMarkerRule { pattern: "^\\d+ passed$", kind: "custom", label: "count", color: "#fff" },
+        CustomMarkerRule { pattern: "(text", kind: "custom", label: "literal", color: "#fff" },
+    ]
+    let res = patch_cast(cast_of(80u64, events), cfg)
+    assert res.cast.header.bloodcast.markers.len() == 2u64
+}
+
+test "incident markers carry the wall clock" {
+    assert format_utc(1700000000i64, true) == "2023-11-14T22:13:20Z"
+    assert format_utc(951782400i64, true) == "2000-02-29T00:00:00Z"
+    let cast = cast_of(80u64, [CastEvent { t: 60.0, code: "o", data: "ERROR: refused\r\n" }])
+    cast.header.has_timestamp = true
+    cast.header.timestamp = 1700000000i64
+    let marks = patch_cast(cast, preset_config("incident")).cast.header.bloodcast.markers
+    assert marks[0].label == "22:14:20Z ERROR: refused"
+    assert marks[1].label == "2023-11-14T22:13:20Z"
+}
+
+test "ci speeds up steady logs but not the failure" {
+    let events: Vec<CastEvent> = []
+    let i: u64 = 0u64
+    while i < 300u64 {
+        let line = if i == 150u64 { "ERROR: boom\r\n" } else { "compiling unit ${i}\r\n" }
+        events.push(CastEvent { t: i.to_f64() / 10.0, code: "o", data: line })
+        i += 1u64
+    }
+    let res = patch_cast(cast_of(80u64, events), preset_config("ci"))
+    assert res.new_duration < 6.0
+    let ev = res.cast.events
+    assert ev[151].t - ev[150].t > 0.09
+}
+
+test "high-entropy scrubbing keeps package names and catches random tokens" {
+    let opts = ScrubOptions { scrub_high_entropy: true }
+    let data = "kernel-devel-3.2.9-2.fc16.x86_64.rpm\r\nq wJalrXUtnFEMI/K7MDENG/bPxRfiCYzzzzzzKEY\r\n"
+    let (out, _) = scrub_cast(cast_of(80u64, [CastEvent { t: 1.0, code: "o", data }]), opts)
+    assert out.events[0].data.contains("kernel-devel-3.2.9-2.fc16.x86_64.rpm")
+    assert !out.events[0].data.contains("wJalrXUtnFEMI")
+}
+
+test "an exact match ranks above a near miss" {
+    let raw = std.bytes.of_str("{\"version\":2,\"width\":80,\"height\":24}\n[1.0,\"o\",\"shard_1459 processed\\r\\nx shard_459 processed\\r\\n\"]\n")
+    let .Some(lc) = parse_cast_lite(raw.view_of()) else { fail std.NotFound {} }
+    let q = std.bytes.of_str("shard_459 processed")
+    let hits = search_index_lite(build_index_lite(lc), q.view_of(), 5u64)
+    assert std.text.from_utf8_lossy(hits[0].snippet.view_of()) == "x shard_459 processed"
+}
+
+test "underline colors in semicolon form don't change other styles" {
+    let t = VtTerm.new(2u64, 20u64)
+    t.feed_str("\x1b[58;2;1;2;3mu\x1b[58;5;4;1mb")
+    assert t.cell_at(0u64, 0u64).attrs == 0u16
+    assert t.cell_at(0u64, 1u64).attrs == ATTR_BOLD
+}
+
+test "v3 casts are read in absolute time and written back without drift" {
+    let raw = std.text.replace("{'version':3,'term':{'cols':100,'rows':30,'type':'xterm','theme':{'fg':'#fff'}},'tags':['a'],'env':{'cols':'7'}}\n# note\n[0.5,'o','one\\r\\n']\n# more\n[0.0000004,'r','90x20']\n[0.0000004,'o','two\\r\\n']\n[1.25,'x','0']\n", "'", "\"")
+    let bs = std.bytes.of_str(raw)
+    let cast = parse_cast(bs.view_of())?
+    assert cast.header.width == 100u64 && cast.header.height == 30u64
+    assert cast.header.theme.fg == "#fff"
+    assert cast.events.len() == 4u64
+    assert cast.events[3].t > 1.75 && cast.events[3].t < 1.7501
+    let out = write_cast(cast)
+    let text = std.text.from_utf8_lossy(out.view_of())
+    assert text.contains("\"term\":{\"cols\":100,\"rows\":30,\"type\":\"xterm\",\"theme\":{\"fg\":\"#fff\"}}")
+    assert text.contains("[0.000001, \"o\", \"two")
+    assert text.contains("[1.25, \"x\", \"0\"]")
+    assert !text.contains("\"width\"")
+    let .Some(lc) = parse_cast_lite(bs.view_of()) else { fail std.NotFound {} }
+    assert lc.width == 100u64 && lc.height == 30u64
+    assert lc.events.len() == 4u64 && lc.events[3].t == cast.events[3].t
+}
+
+test "other cast versions are refused, not misread" {
+    let bs = std.bytes.of_str("{\"version\":4}\n[0.5,\"o\",\"x\"]\n")
+    assert parse_cast_lite(bs.view_of()) is .None
+    let refused = false
+    let _ = parse_cast(bs.view_of()) catch { CastError { .. } => { refused = true; CastFile { header: CastHeader {}, events: [] } } }
+    assert refused
+}
+
+priv fn scrub_line(line: str) -> str {
+    scrubbed(cast_of(200u64, [CastEvent { t: 1.0, code: "o", data: line.clone() }]))
+}
+
+// The keys are put together here so that no scanner takes this file for a leak.
+test "scrub knows keys by how they start, with nothing beside them" {
+    let tail = "Zq7Lm2Xw9Rt4Vb8Nc3Kd6Hf1Js5Gp0Ty7Ue2Wa9"
+    for start in ["sk-ant-api03-", "sk-proj-", "glpat-", "xoxb-", "npm_", "hf_", "AIza", "dop_v1_", "SG.", "ya29.", "figd_", "gsk_"] {
+        assert !scrub_line("$start$tail$tail").contains("Lm2Xw9Rt4")
+    }
+    assert !scrub_line("https://hooks.slack.com/services/T0$tail").contains("Lm2Xw9Rt4")
+}
+
+test "scrub finds secrets by their label, in addresses, headers and flags" {
+    for line in [
+        "postgres://shop:hunter2pass@db.internal/shop",
+        "Authorization: Basic aHVudGVyMnBhc3M=hunter2pass",
+        "curl -u admin:hunter2pass https://example.com",
+        "mysqldump --password hunter2pass shop",
+        "SMTP_PASS=hunter2pass",
+        "x-api-key: hunter2pass",
+        "AWS Secret Access Key [None]: q8hunter2passZ7Lm2Xw9Rt4Vb8Nc3Kd6Hf1Js5G",
+        "mailgun: 51bb70d3hunter2pass9e0ecd17ec0a6f8ed289",
+    ] {
+        assert !scrub_line(line).contains("hunter2pass")
+    }
+    assert scrub_line("postgres://shop:hunter2pass@db.internal/shop").contains("@db.internal/shop")
+}
+
+test "scrub leaves commits, checksums, versions and references alone" {
+    for line in [
+        "commit 4b1d9f0c2e7a8b6d5c3f1e0a9b8c7d6e5f4a3b2c",
+        "sha512-Zq7Lm2Xw9Rt4Vb8Nc3Kd6Hf1Js5Gp0Ty7Ue2Wa9Zq7Lm2Xw9Rt4Vb8Nc3Kd6Hf1Js5G",
+        "256 SHA256:Zq7Lm2Xw9Rt4Vb8Nc3Kd6Hf1Js5Gp0Ty7Ue2Wa9Zq7L shop (ED25519)",
+        "550e8400-e29b-41d4-a716-446655440000",
+        "space-separated-tokens: ^2.0.0",
+        "API_KEY=$$OPENAI_API_KEY",
+        "node_modules/@babel/helper-create-class-features-plugin/lib/index.js",
+        "https://github.com/betterleaks/betterleaks/releases/tag/v2.0.3",
+    ] {
+        assert scrub_line(line).contains(line[line.len() - 12u64..line.len()])
+    }
+}
+
+test "agent preset marks each step of Claude Code once, and no command twice" {
+    let step = "\u{1b}[H\u{1b}[2J❯ fix the cart\r\n\r\n⏺ Update(cart.js)\r\n  done\r\n"
+    let cast = cast_of(60u64, [
+        CastEvent { t: 1.0, code: "o", data: "❯ claude 'fix the cart'\r\n" },
+        CastEvent { t: 2.0, code: "o", data: "\u{1b}[?1049h$step" },
+        CastEvent { t: 5.0, code: "o", data: step.clone() },
+        CastEvent { t: 9.0, code: "o", data: "\u{1b}[?1049l\r\n" },
+        CastEvent { t: 10.0, code: "o", data: "❯ npm test\r\n" },
+    ])
+    let res = patch_cast(cast, preset_config("agent"))
+    assert res.cast.header.bloodcast.markers.len() == 1u64
+    assert res.cast.header.bloodcast.markers[0].label == "Update(cart.js)"
+    assert res.cast.header.bloodcast.commands.len() == 3u64
+}
+
+test "scrub covers keys that the terminal sent as codes" {
+    let key = "ghp_a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8"
+    // As in Kitty with and without the shifted key, with keys let go, with the text, and as in xterm.
+    let way: u64 = 0u64
+    while way < 5u64 {
+        let events: Vec<CastEvent> = []
+        let spelled = std.bytes.of_str(key)
+        for c in spelled.view_of() {
+            let up = c >= 'A' && c <= 'Z'
+            let base = if up { c + 32u8 } else if c == '_' { '-' } else { c }
+            let shift = if base != c { 2u64 } else { 1u64 }
+            let data = if way == 0u64 { if shift == 2u64 { "\x1b[${base}:${c};2u" } else { "\x1b[${base}u" } }
+                else if way == 1u64 { "\x1b[${base};${shift}u" }
+                else if way == 2u64 { "\x1b[57441;2u\x1b[${base};${shift}:1u\x1b[${base};${shift}:3u\x1b[57441;1:3u" }
+                else if way == 3u64 { "\x1b[${base};${shift};${c}u" }
+                else { "\x1b[27;${shift};${if shift == 2u64 { c } else { base }}~" }
+            // Some arrive in two parts.
+            if c == 'a' {
+                events.push(CastEvent { t: 1.0, code: "i", data: data[0u64..4u64].clone() })
+                events.push(CastEvent { t: 1.0, code: "i", data: data[4u64..data.len()].clone() })
+            } else {
+                events.push(CastEvent { t: 1.0, code: "i", data })
+            }
+        }
+        events.push(CastEvent { t: 2.0, code: "i", data: "\x1b[13u\x1b[A\x1b[99;5u\x1b[111;1u\x1b[107u" })
+        let (out, report) = scrub_cast(cast_of(80u64, events), ScrubOptions {})
+        assert report.redactions > 0u64
+        let typed: str = ""
+        for e in out.events { typed.push(e.data) }
+        assert typed.contains("[REDACTED]")
+        assert typed.ends_with("\r\x1b[A\x03ok")
+        for c in spelled.view_of() {
+            if c != '_' { assert !typed.contains("[${c};") && !typed.contains("[${c}u") && !typed.contains(";${c}~") }
+        }
+        way += 1u64
+    }
+}

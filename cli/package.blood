@@ -1,0 +1,12 @@
+Package {
+    name: "cli"
+    src: "."
+    entry: "bloodcast.cli.main"
+    deps: [
+        Dep { name: "commands" },
+        Dep { name: "term", caps: [.Fs, .Env, .Stdio, .Clock], allow_ffi: true },
+        Dep { name: "pty", source: .Blood, allow_ffi: true },
+    ]
+    ffi: Ffi {}
+    caps: [.Fs, .Env, .Stdio, .Clock]
+}

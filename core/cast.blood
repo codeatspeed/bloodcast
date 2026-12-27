@@ -1,0 +1,1288 @@
+/// Pure-Blood `asciicast` v2 and v3 NDJSON parser, writer, and `"bloodcast"` manifest codec.
+/// Uses custom compact decimal float helpers and streaming JSON scanning to avoid pulling
+/// Ryu/Eisel-Lemire tables or `std.json` codecs into the WASM bundle.
+namespace core
+
+pub struct CastError {
+    pub message: str
+    pub line: u64 = 0u64
+}
+
+pub struct CastTheme {
+    pub present: bool = false
+    pub fg: str = ""
+    pub bg: str = ""
+    pub palette: str = ""
+}
+
+pub fn CastTheme.dup(t: CastTheme) -> CastTheme {
+    CastTheme { present: t.present, fg: t.fg.clone(), bg: t.bg.clone(), palette: t.palette.clone() }
+}
+
+pub struct BcChapter {
+    pub t: f64
+    pub label: str
+}
+
+pub fn BcChapter.dup(c: BcChapter) -> BcChapter {
+    BcChapter { t: c.t, label: c.label.clone() }
+}
+
+pub struct BcMarker {
+    pub t: f64
+    pub kind: str
+    pub label: str
+    pub color: str
+}
+
+pub fn BcMarker.dup(m: BcMarker) -> BcMarker {
+    BcMarker { t: m.t, kind: m.kind.clone(), label: m.label.clone(), color: m.color.clone() }
+}
+
+pub struct BcCommand {
+    pub t: f64
+    pub cmd: str
+}
+
+pub fn BcCommand.dup(c: BcCommand) -> BcCommand {
+    BcCommand { t: c.t, cmd: c.cmd.clone() }
+}
+
+@derive(Copy, Eq)
+pub struct BcRules {
+    pub collapse_stasis_ms: u64 = 1500u64
+    pub stasis_speed: f64 = 12.0
+}
+
+pub struct BcManifest {
+    pub present: bool = false
+    pub version: u64 = 1u64
+    pub preset: str = ""
+    pub chapters: Vec<BcChapter> = []
+    pub markers: Vec<BcMarker> = []
+    pub commands: Vec<BcCommand> = []
+    pub rules: BcRules = BcRules {}
+}
+
+pub fn BcManifest.empty() -> BcManifest {
+    BcManifest {}
+}
+
+pub fn BcManifest.dup(m: BcManifest) -> BcManifest {
+    let ch: Vec<BcChapter> = []
+    for c in m.chapters { ch.push(c.dup()) }
+    let mk: Vec<BcMarker> = []
+    for x in m.markers { mk.push(x.dup()) }
+    let cm: Vec<BcCommand> = []
+    for x in m.commands { cm.push(x.dup()) }
+    BcManifest {
+        present: m.present,
+        version: m.version,
+        preset: m.preset.clone(),
+        chapters: ch,
+        markers: mk,
+        commands: cm,
+        rules: m.rules,
+    }
+}
+
+pub struct KvStr {
+    pub key: str
+    pub value: str
+}
+
+pub fn KvStr.dup(k: KvStr) -> KvStr {
+    KvStr { key: k.key.clone(), value: k.value.clone() }
+}
+
+pub struct CastHeader {
+    pub version: u64 = 2u64
+    pub width: u64 = 80u64
+    pub height: u64 = 24u64
+    pub has_timestamp: bool = false
+    pub timestamp: i64 = 0i64
+    pub has_idle_time_limit: bool = false
+    pub idle_time_limit: f64 = 0.0
+    pub has_title: bool = false
+    pub title: str = ""
+    pub has_command: bool = false
+    pub command: str = ""
+    pub env: Vec<KvStr> = []
+    pub theme: CastTheme = CastTheme {}
+    pub bloodcast: BcManifest = BcManifest {}
+    pub extra: Vec<KvStr> = []
+    /// v3 only: fields of `term` other than the size and theme, as raw JSON.
+    pub term_extra: Vec<KvStr> = []
+}
+
+pub fn CastHeader.dup(h: CastHeader) -> CastHeader {
+    let env: Vec<KvStr> = []
+    for e in h.env { env.push(e.dup()) }
+    let extra: Vec<KvStr> = []
+    for x in h.extra { extra.push(x.dup()) }
+    let term_extra: Vec<KvStr> = []
+    for x in h.term_extra { term_extra.push(x.dup()) }
+    CastHeader {
+        version: h.version,
+        width: h.width,
+        height: h.height,
+        has_timestamp: h.has_timestamp,
+        timestamp: h.timestamp,
+        has_idle_time_limit: h.has_idle_time_limit,
+        idle_time_limit: h.idle_time_limit,
+        has_title: h.has_title,
+        title: h.title.clone(),
+        has_command: h.has_command,
+        command: h.command.clone(),
+        env,
+        theme: h.theme.dup(),
+        bloodcast: h.bloodcast.dup(),
+        extra,
+        term_extra,
+    }
+}
+
+/// `t` counts seconds from the start, also for v3 files, which store the gap since the previous event.
+pub struct CastEvent {
+    pub t: f64
+    pub code: str
+    pub data: str
+}
+
+pub fn CastEvent.dup(e: CastEvent) -> CastEvent {
+    CastEvent { t: e.t, code: e.code.clone(), data: e.data.clone() }
+}
+
+pub struct CastFile {
+    pub header: CastHeader
+    pub events: Vec<CastEvent>
+}
+
+pub fn CastFile.dup(c: CastFile) -> CastFile {
+    let evs: Vec<CastEvent> = Vec.with_capacity<CastEvent>(c.events.len())
+    for e in c.events { evs.push(e.dup()) }
+    CastFile { header: c.header.clone(), events: evs }
+}
+
+pub fn parse_f64_fast(src: [u8]) -> Option<f64> {
+    let n = src.len()
+    if n == 0u64 { return .None }
+    let i: u64 = 0u64
+    let neg = false
+    if src[i] == '-' {
+        neg = true
+        i += 1u64
+    } else if src[i] == '+' {
+        i += 1u64
+    }
+    if i >= n { return .None }
+    let int_part: f64 = 0.0
+    let digits: u64 = 0u64
+    while i < n && src[i] >= '0' && src[i] <= '9' {
+        int_part = int_part * 10.0 + (src[i] - '0').to_f64()
+        digits += 1u64
+        i += 1u64
+    }
+    let frac: f64 = 0.0
+    let scale: f64 = 1.0
+    if i < n && src[i] == '.' {
+        i += 1u64
+        while i < n && src[i] >= '0' && src[i] <= '9' {
+            if scale < 1e12 {
+                frac = frac * 10.0 + (src[i] - '0').to_f64()
+                scale = scale * 10.0
+            }
+            digits += 1u64
+            i += 1u64
+        }
+    }
+    if digits == 0u64 { return .None }
+    let val = int_part + frac / scale
+    if i < n && (src[i] == 'e' || src[i] == 'E') {
+        i += 1u64
+        let eneg = false
+        if i < n && src[i] == '-' {
+            eneg = true
+            i += 1u64
+        } else if i < n && src[i] == '+' {
+            i += 1u64
+        }
+        let exp: i64 = 0i64
+        let ed: u64 = 0u64
+        while i < n && src[i] >= '0' && src[i] <= '9' {
+            if exp < 300i64 { exp = exp * 10i64 + (src[i] - '0').to_i64() }
+            ed += 1u64
+            i += 1u64
+        }
+        if ed == 0u64 { return .None }
+        let k: i64 = 0i64
+        while k < exp {
+            if eneg { val = val / 10.0 } else { val = val * 10.0 }
+            k += 1i64
+        }
+    }
+    if i != n { return .None }
+    .Some(if neg { 0.0 - val } else { val })
+}
+
+/// Writes `v` in decimal. Much smaller in WASM than the general formatter in `std`.
+pub fn push_dec(mut out: std.bytes.Bytes, v: u64) {
+    let tmp: [u8; 20] = [0u8; 20]
+    let k: u64 = 20u64
+    let r = v
+    while k == 20u64 || r > 0u64 {
+        k -= 1u64
+        tmp[k] = (48u64 + r % 10u64).to_u8()
+        r = r / 10u64
+    }
+    while k < 20u64 {
+        out.push_byte(tmp[k])
+        k += 1u64
+    }
+}
+
+pub fn push_f64_compact(mut out: std.bytes.Bytes, val: f64, max_dec: u64) {
+    let v = val
+    if v < 0.0 {
+        out.push_byte('-')
+        v = 0.0 - v
+    }
+    if max_dec == 0u64 {
+        push_dec(mut out, (v + 0.5).to_u64())
+        return
+    }
+    let scale: u64 = 1u64
+    let d: u64 = 0u64
+    while d < max_dec && d < 9u64 {
+        scale = scale * 10u64
+        d += 1u64
+    }
+    let scaled = (v * scale.to_f64() + 0.5).to_u64()
+    let ip = scaled / scale
+    let fp = scaled % scale
+    push_dec(mut out, ip)
+    if fp == 0u64 { return }
+    out.push_byte('.')
+    let tmp: [u8; 10] = [0u8; 10]
+    let k = d
+    while k > 0u64 {
+        k -= 1u64
+        tmp[k] = (48u64 + (fp % 10u64)).to_u8()
+        fp = fp / 10u64
+    }
+    let end = d
+    while end > 1u64 && tmp[end - 1u64] == '0' { end -= 1u64 }
+    let j: u64 = 0u64
+    while j < end {
+        out.push_byte(tmp[j])
+        j += 1u64
+    }
+}
+
+priv fn hex_val(b: u8) -> i32 {
+    if b >= '0' && b <= '9' { (b - '0').to_i32() }
+    else if b >= 'a' && b <= 'f' { (b - 'a' + 10u8).to_i32() }
+    else if b >= 'A' && b <= 'F' { (b - 'A' + 10u8).to_i32() }
+    else { -1i32 }
+}
+
+priv fn parse_hex4(src: [u8], pos: u64) -> Option<u32> {
+    if pos + 4u64 > src.len() { return .None }
+    let h0 = hex_val(src[pos])
+    let h1 = hex_val(src[pos + 1u64])
+    let h2 = hex_val(src[pos + 2u64])
+    let h3 = hex_val(src[pos + 3u64])
+    if h0 < 0i32 || h1 < 0i32 || h2 < 0i32 || h3 < 0i32 { return .None }
+    .Some(((h0 << 12) | (h1 << 8) | (h2 << 4) | h3).to_u32())
+}
+
+priv fn skip_ws(src: [u8], mut pos: u64) {
+    let n = src.len()
+    while pos < n {
+        let b = src[pos]
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' { pos += 1u64 } else { break }
+    }
+}
+
+/// Parses a JSON string starting at `"` and advances `pos` past closing `"`.
+priv fn parse_json_str(src: [u8], mut pos: u64, mut out: std.bytes.Bytes) -> bool {
+    let n = src.len()
+    out.clear()
+    if pos >= n || src[pos] != '"' { return false }
+    pos += 1u64
+    let run_start = pos
+    while pos < n {
+        let b = src[pos]
+        if b == '"' {
+            if pos > run_start { out.push_bytes(src[run_start..pos]) }
+            pos += 1u64
+            return true
+        }
+        if b == '\\' {
+            if pos > run_start { out.push_bytes(src[run_start..pos]) }
+            pos += 1u64
+            if pos >= n { return false }
+            let esc = src[pos]
+            pos += 1u64
+            if esc == '"' { out.push_byte('"') }
+            else if esc == '\\' { out.push_byte('\\') }
+            else if esc == '/' { out.push_byte('/') }
+            else if esc == 'b' { out.push_byte(0x08u8) }
+            else if esc == 'f' { out.push_byte(0x0Cu8) }
+            else if esc == 'n' { out.push_byte('\n') }
+            else if esc == 'r' { out.push_byte('\r') }
+            else if esc == 't' { out.push_byte('\t') }
+            else if esc == 'u' {
+                let .Some(u1) = parse_hex4(src, pos) else { return false }
+                pos += 4u64
+                if u1 >= 0xD800u32 && u1 <= 0xDBFFu32 {
+                    if pos + 2u64 <= n && src[pos] == '\\' && src[pos + 1u64] == 'u' {
+                        let .Some(u2) = parse_hex4(src, pos + 2u64) else { return false }
+                        if u2 >= 0xDC00u32 && u2 <= 0xDFFFu32 {
+                            pos += 6u64
+                            let cp = 0x1_0000u32 + ((u1 - 0xD800u32) << 10) + (u2 - 0xDC00u32)
+                            push_utf8_scalar(mut out, cp)
+                        } else {
+                            push_utf8_scalar(mut out, 0xFFFDu32)
+                        }
+                    } else {
+                        push_utf8_scalar(mut out, 0xFFFDu32)
+                    }
+                } else if u1 >= 0xDC00u32 && u1 <= 0xDFFFu32 {
+                    push_utf8_scalar(mut out, 0xFFFDu32)
+                } else {
+                    push_utf8_scalar(mut out, u1)
+                }
+            } else {
+                return false
+            }
+            run_start = pos
+        } else {
+            pos += 1u64
+        }
+    }
+    false
+}
+
+priv fn parse_json_num_span(src: [u8], mut pos: u64) -> Option<(u64, u64)> {
+    let n = src.len()
+    let start = pos
+    if pos < n && src[pos] == '-' { pos += 1u64 }
+    let digits: u64 = 0u64
+    while pos < n && src[pos] >= '0' && src[pos] <= '9' {
+        digits += 1u64
+        pos += 1u64
+    }
+    if digits == 0u64 { return .None }
+    if pos < n && src[pos] == '.' {
+        pos += 1u64
+        while pos < n && src[pos] >= '0' && src[pos] <= '9' { pos += 1u64 }
+    }
+    if pos < n && (src[pos] == 'e' || src[pos] == 'E') {
+        pos += 1u64
+        if pos < n && (src[pos] == '+' || src[pos] == '-') { pos += 1u64 }
+        while pos < n && src[pos] >= '0' && src[pos] <= '9' { pos += 1u64 }
+    }
+    .Some((start, pos))
+}
+
+priv fn parse_json_f64(src: [u8], mut pos: u64) -> Option<f64> {
+    let .Some((s, e)) = parse_json_num_span(src, mut pos) else { return .None }
+    parse_f64_fast(src[s..e])
+}
+
+priv fn parse_json_i64(src: [u8], mut pos: u64) -> Option<i64> {
+    let .Some((s, e)) = parse_json_num_span(src, mut pos) else { return .None }
+    let sl = src[s..e]
+    let i: u64 = 0u64
+    let neg = false
+    if i < sl.len() && sl[i] == '-' {
+        neg = true
+        i += 1u64
+    }
+    let acc: i64 = 0i64
+    while i < sl.len() && sl[i] >= '0' && sl[i] <= '9' {
+        acc = acc * 10i64 + (sl[i] - '0').to_i64()
+        i += 1u64
+    }
+    .Some(if neg { 0i64 - acc } else { acc })
+}
+
+/// Skips any valid JSON value starting at `pos` and advances `pos` past it.
+priv fn skip_json_value(src: [u8], mut pos: u64) -> bool {
+    let n = src.len()
+    skip_ws(src, mut pos)
+    if pos >= n { return false }
+    let b = src[pos]
+    if b == '"' {
+        pos += 1u64
+        while pos < n {
+            let c = src[pos]
+            if c == '\\' {
+                pos += 2u64
+            } else if c == '"' {
+                pos += 1u64
+                return true
+            } else {
+                pos += 1u64
+            }
+        }
+        return false
+    }
+    if b == '{' || b == '[' {
+        let depth: u64 = 1u64
+        pos += 1u64
+        while pos < n && depth > 0u64 {
+            let c = src[pos]
+            if c == '"' {
+                pos += 1u64
+                while pos < n {
+                    let sc = src[pos]
+                    if sc == '\\' { pos += 2u64 }
+                    else if sc == '"' { pos += 1u64; break }
+                    else { pos += 1u64 }
+                }
+            } else if c == '{' || c == '[' {
+                depth += 1u64
+                pos += 1u64
+            } else if c == '}' || c == ']' {
+                depth -= 1u64
+                pos += 1u64
+            } else {
+                pos += 1u64
+            }
+        }
+        return depth == 0u64
+    }
+    if b == '-' || (b >= '0' && b <= '9') {
+        return parse_json_num_span(src, mut pos) is .Some(_)
+    }
+    if b == 't' && pos + 4u64 <= n && src[pos + 1u64] == 'r' && src[pos + 2u64] == 'u' && src[pos + 3u64] == 'e' {
+        pos += 4u64
+        return true
+    }
+    if b == 'f' && pos + 5u64 <= n && src[pos + 1u64] == 'a' && src[pos + 2u64] == 'l' && src[pos + 3u64] == 's' && src[pos + 4u64] == 'e' {
+        pos += 5u64
+        return true
+    }
+    if b == 'n' && pos + 4u64 <= n && src[pos + 1u64] == 'u' && src[pos + 2u64] == 'l' && src[pos + 3u64] == 'l' {
+        pos += 4u64
+        return true
+    }
+    false
+}
+
+priv fn bytes_eq_str(bs: [u8], s: str) -> bool {
+    if bs.len() != s.len() { return false }
+    let i: u64 = 0u64
+    while i < bs.len() {
+        if bs[i] != s.byte(i) { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn parse_theme_obj(src: [u8], mut pos: u64, mut scratch: std.bytes.Bytes) -> CastTheme {
+    let th = CastTheme { present: true }
+    skip_ws(src, mut pos)
+    if pos >= src.len() || src[pos] != '{' {
+        let _ = skip_json_value(src, mut pos)
+        return CastTheme {}
+    }
+    pos += 1u64
+    let first = true
+    while pos < src.len() {
+        skip_ws(src, mut pos)
+        if pos < src.len() && src[pos] == '}' { pos += 1u64; return th }
+        if !first {
+            if pos >= src.len() || src[pos] != ',' { return th }
+            pos += 1u64
+            skip_ws(src, mut pos)
+        }
+        first = false
+        let kbuf = std.bytes.Bytes.new()
+        if !parse_json_str(src, mut pos, mut kbuf) { return th }
+        skip_ws(src, mut pos)
+        if pos >= src.len() || src[pos] != ':' { return th }
+        pos += 1u64
+        skip_ws(src, mut pos)
+        let kv = kbuf.view_of()
+        if bytes_eq_str(kv, "fg") && parse_json_str(src, mut pos, mut scratch) {
+            th.fg = std.text.from_utf8_lossy(scratch.view_of())
+        } else if bytes_eq_str(kv, "bg") && parse_json_str(src, mut pos, mut scratch) {
+            th.bg = std.text.from_utf8_lossy(scratch.view_of())
+        } else if bytes_eq_str(kv, "palette") && parse_json_str(src, mut pos, mut scratch) {
+            th.palette = std.text.from_utf8_lossy(scratch.view_of())
+        } else {
+            let _ = skip_json_value(src, mut pos)
+        }
+    }
+    th
+}
+
+priv fn parse_manifest_at(src: [u8], mut pos: u64, mut scratch: std.bytes.Bytes) -> BcManifest {
+    let m = BcManifest { present: true }
+    skip_ws(src, mut pos)
+    if pos >= src.len() || src[pos] != '{' {
+        let _ = skip_json_value(src, mut pos)
+        return BcManifest {}
+    }
+    pos += 1u64
+    let first = true
+    while pos < src.len() {
+        skip_ws(src, mut pos)
+        if pos < src.len() && src[pos] == '}' { pos += 1u64; return m }
+        if !first {
+            if pos >= src.len() || src[pos] != ',' { return m }
+            pos += 1u64
+            skip_ws(src, mut pos)
+        }
+        first = false
+        let kbuf = std.bytes.Bytes.new()
+        if !parse_json_str(src, mut pos, mut kbuf) { return m }
+        skip_ws(src, mut pos)
+        if pos >= src.len() || src[pos] != ':' { return m }
+        pos += 1u64
+        skip_ws(src, mut pos)
+        let kv = kbuf.view_of()
+        if bytes_eq_str(kv, "version") {
+            let v = parse_json_i64(src, mut pos) ?? 1i64
+            m.version = if v < 0i64 { 1u64 } else { v.to_u64() }
+        } else if bytes_eq_str(kv, "preset") {
+            if parse_json_str(src, mut pos, mut scratch) {
+                m.preset = std.text.from_utf8_lossy(scratch.view_of())
+            }
+        } else if bytes_eq_str(kv, "chapters") && pos < src.len() && src[pos] == '[' {
+            pos += 1u64
+            let cf = true
+            while pos < src.len() {
+                skip_ws(src, mut pos)
+                if pos < src.len() && src[pos] == ']' { pos += 1u64; break }
+                if !cf {
+                    if pos >= src.len() || src[pos] != ',' { break }
+                    pos += 1u64
+                    skip_ws(src, mut pos)
+                }
+                cf = false
+                if pos < src.len() && src[pos] == '[' {
+                    pos += 1u64
+                    skip_ws(src, mut pos)
+                    let t = parse_json_f64(src, mut pos) ?? 0.0
+                    skip_ws(src, mut pos)
+                    if pos < src.len() && src[pos] == ',' { pos += 1u64 }
+                    skip_ws(src, mut pos)
+                    let lbl: str = ""
+                    if parse_json_str(src, mut pos, mut scratch) {
+                        lbl = std.text.from_utf8_lossy(scratch.view_of())
+                    }
+                    while pos < src.len() && src[pos] != ']' { pos += 1u64 }
+                    if pos < src.len() { pos += 1u64 }
+                    m.chapters.push(BcChapter { t, label: lbl })
+                } else {
+                    let _ = skip_json_value(src, mut pos)
+                }
+            }
+        } else if bytes_eq_str(kv, "markers") && pos < src.len() && src[pos] == '[' {
+            pos += 1u64
+            let mf = true
+            while pos < src.len() {
+                skip_ws(src, mut pos)
+                if pos < src.len() && src[pos] == ']' { pos += 1u64; break }
+                if !mf {
+                    if pos >= src.len() || src[pos] != ',' { break }
+                    pos += 1u64
+                    skip_ws(src, mut pos)
+                }
+                mf = false
+                if pos < src.len() && src[pos] == '{' {
+                    pos += 1u64
+                    let mt: f64 = 0.0
+                    let mk: str = ""
+                    let ml: str = ""
+                    let mc: str = "#ef4444"
+                    let ff = true
+                    while pos < src.len() {
+                        skip_ws(src, mut pos)
+                        if pos < src.len() && src[pos] == '}' { pos += 1u64; break }
+                        if !ff {
+                            if pos >= src.len() || src[pos] != ',' { break }
+                            pos += 1u64
+                            skip_ws(src, mut pos)
+                        }
+                        ff = false
+                        let fk = std.bytes.Bytes.new()
+                        if !parse_json_str(src, mut pos, mut fk) { break }
+                        skip_ws(src, mut pos)
+                        if pos >= src.len() || src[pos] != ':' { break }
+                        pos += 1u64
+                        skip_ws(src, mut pos)
+                        let fkv = fk.view_of()
+                        if bytes_eq_str(fkv, "t") { mt = parse_json_f64(src, mut pos) ?? 0.0 }
+                        else if bytes_eq_str(fkv, "kind") && parse_json_str(src, mut pos, mut scratch) { mk = std.text.from_utf8_lossy(scratch.view_of()) }
+                        else if bytes_eq_str(fkv, "label") && parse_json_str(src, mut pos, mut scratch) { ml = std.text.from_utf8_lossy(scratch.view_of()) }
+                        else if bytes_eq_str(fkv, "color") && parse_json_str(src, mut pos, mut scratch) { mc = std.text.from_utf8_lossy(scratch.view_of()) }
+                        else { let _ = skip_json_value(src, mut pos) }
+                    }
+                    m.markers.push(BcMarker { t: mt, kind: mk, label: ml, color: mc })
+                } else {
+                    let _ = skip_json_value(src, mut pos)
+                }
+            }
+        } else if bytes_eq_str(kv, "commands") && pos < src.len() && src[pos] == '[' {
+            pos += 1u64
+            let cf = true
+            while pos < src.len() {
+                skip_ws(src, mut pos)
+                if pos < src.len() && src[pos] == ']' { pos += 1u64; break }
+                if !cf {
+                    if pos >= src.len() || src[pos] != ',' { break }
+                    pos += 1u64
+                    skip_ws(src, mut pos)
+                }
+                cf = false
+                if pos < src.len() && src[pos] == '{' {
+                    pos += 1u64
+                    let ct: f64 = 0.0
+                    let cc: str = ""
+                    let ff = true
+                    while pos < src.len() {
+                        skip_ws(src, mut pos)
+                        if pos < src.len() && src[pos] == '}' { pos += 1u64; break }
+                        if !ff {
+                            if pos >= src.len() || src[pos] != ',' { break }
+                            pos += 1u64
+                            skip_ws(src, mut pos)
+                        }
+                        ff = false
+                        let fk = std.bytes.Bytes.new()
+                        if !parse_json_str(src, mut pos, mut fk) { break }
+                        skip_ws(src, mut pos)
+                        if pos >= src.len() || src[pos] != ':' { break }
+                        pos += 1u64
+                        skip_ws(src, mut pos)
+                        let fkv = fk.view_of()
+                        if bytes_eq_str(fkv, "t") { ct = parse_json_f64(src, mut pos) ?? 0.0 }
+                        else if bytes_eq_str(fkv, "cmd") && parse_json_str(src, mut pos, mut scratch) { cc = std.text.from_utf8_lossy(scratch.view_of()) }
+                        else { let _ = skip_json_value(src, mut pos) }
+                    }
+                    m.commands.push(BcCommand { t: ct, cmd: cc })
+                } else {
+                    let _ = skip_json_value(src, mut pos)
+                }
+            }
+        } else if bytes_eq_str(kv, "rules") && pos < src.len() && src[pos] == '{' {
+            pos += 1u64
+            let ff = true
+            while pos < src.len() {
+                skip_ws(src, mut pos)
+                if pos < src.len() && src[pos] == '}' { pos += 1u64; break }
+                if !ff {
+                    if pos >= src.len() || src[pos] != ',' { break }
+                    pos += 1u64
+                    skip_ws(src, mut pos)
+                }
+                ff = false
+                let fk = std.bytes.Bytes.new()
+                if !parse_json_str(src, mut pos, mut fk) { break }
+                skip_ws(src, mut pos)
+                if pos >= src.len() || src[pos] != ':' { break }
+                pos += 1u64
+                skip_ws(src, mut pos)
+                let fkv = fk.view_of()
+                if bytes_eq_str(fkv, "collapse_stasis_ms") {
+                    let v = parse_json_i64(src, mut pos) ?? 1500i64
+                    m.rules.collapse_stasis_ms = if v < 0i64 { 0u64 } else { v.to_u64() }
+                } else if bytes_eq_str(fkv, "stasis_speed") {
+                    m.rules.stasis_speed = parse_json_f64(src, mut pos) ?? 12.0
+                } else {
+                    let _ = skip_json_value(src, mut pos)
+                }
+            }
+        } else {
+            let _ = skip_json_value(src, mut pos)
+        }
+    }
+    m
+}
+
+pub fn parse_manifest_json(raw: [u8]) -> BcManifest {
+    let pos: u64 = 0u64
+    let scratch = std.bytes.Bytes.new()
+    parse_manifest_at(raw, mut pos, mut scratch)
+}
+
+/// Reads the `term` object of a v3 header.
+priv fn parse_term_obj(src: [u8], mut pos: u64, mut h: CastHeader, mut scratch: std.bytes.Bytes) -> bool {
+    pos += 1u64
+    let first = true
+    while pos < src.len() {
+        skip_ws(src, mut pos)
+        if pos < src.len() && src[pos] == '}' { pos += 1u64; return true }
+        if !first {
+            if pos >= src.len() || src[pos] != ',' { return false }
+            pos += 1u64
+            skip_ws(src, mut pos)
+        }
+        first = false
+        let kbuf = std.bytes.Bytes.new()
+        if !parse_json_str(src, mut pos, mut kbuf) { return false }
+        skip_ws(src, mut pos)
+        if pos >= src.len() || src[pos] != ':' { return false }
+        pos += 1u64
+        skip_ws(src, mut pos)
+        let kv = kbuf.view_of()
+        if bytes_eq_str(kv, "cols") {
+            let v = parse_json_i64(src, mut pos) ?? 80i64
+            h.width = if v <= 0i64 { 80u64 } else { v.to_u64() }
+        } else if bytes_eq_str(kv, "rows") {
+            let v = parse_json_i64(src, mut pos) ?? 24i64
+            h.height = if v <= 0i64 { 24u64 } else { v.to_u64() }
+        } else if bytes_eq_str(kv, "theme") {
+            h.theme = parse_theme_obj(src, mut pos, mut scratch)
+        } else {
+            let vs = pos
+            if !skip_json_value(src, mut pos) { return false }
+            h.term_extra.push(KvStr {
+                key: std.text.from_utf8_lossy(kv),
+                value: std.text.from_utf8_lossy(src[vs..pos]),
+            })
+        }
+    }
+    false
+}
+
+priv fn parse_header_line(line: [u8]) -> CastHeader fails { CastError } {
+    let h = CastHeader {}
+    let pos: u64 = 0u64
+    skip_ws(line, mut pos)
+    if pos >= line.len() || line[pos] != '{' {
+        fail CastError { message: "header line must be a JSON object", line: 1u64 }
+    }
+    pos += 1u64
+    let scratch = std.bytes.Bytes.new()
+    let kbuf = std.bytes.Bytes.new()
+    let first = true
+    while pos < line.len() {
+        skip_ws(line, mut pos)
+        if pos < line.len() && line[pos] == '}' { return h }
+        if !first {
+            if pos >= line.len() || line[pos] != ',' {
+                fail CastError { message: "expected ',' in header", line: 1u64 }
+            }
+            pos += 1u64
+            skip_ws(line, mut pos)
+        }
+        first = false
+        if !parse_json_str(line, mut pos, mut kbuf) {
+            fail CastError { message: "invalid header key", line: 1u64 }
+        }
+        skip_ws(line, mut pos)
+        if pos >= line.len() || line[pos] != ':' {
+            fail CastError { message: "expected ':' after header key", line: 1u64 }
+        }
+        pos += 1u64
+        skip_ws(line, mut pos)
+        let kv = kbuf.view_of()
+        if bytes_eq_str(kv, "version") {
+            let v = parse_json_i64(line, mut pos) ?? 2i64
+            h.version = if v < 0i64 { 2u64 } else { v.to_u64() }
+        } else if bytes_eq_str(kv, "width") {
+            let v = parse_json_i64(line, mut pos) ?? 80i64
+            h.width = if v <= 0i64 { 80u64 } else { v.to_u64() }
+        } else if bytes_eq_str(kv, "height") {
+            let v = parse_json_i64(line, mut pos) ?? 24i64
+            h.height = if v <= 0i64 { 24u64 } else { v.to_u64() }
+        } else if bytes_eq_str(kv, "timestamp") {
+            let .Some(v) = parse_json_i64(line, mut pos) else {
+                fail CastError { message: "invalid timestamp", line: 1u64 }
+            }
+            h.has_timestamp = true
+            h.timestamp = v
+        } else if bytes_eq_str(kv, "idle_time_limit") {
+            let .Some(v) = parse_json_f64(line, mut pos) else {
+                fail CastError { message: "invalid idle_time_limit", line: 1u64 }
+            }
+            h.has_idle_time_limit = true
+            h.idle_time_limit = v
+        } else if bytes_eq_str(kv, "title") {
+            if parse_json_str(line, mut pos, mut scratch) {
+                h.has_title = true
+                h.title = std.text.from_utf8_lossy(scratch.view_of())
+            } else {
+                let _ = skip_json_value(line, mut pos)
+            }
+        } else if bytes_eq_str(kv, "command") {
+            if parse_json_str(line, mut pos, mut scratch) {
+                h.has_command = true
+                h.command = std.text.from_utf8_lossy(scratch.view_of())
+            } else {
+                let _ = skip_json_value(line, mut pos)
+            }
+        } else if bytes_eq_str(kv, "env") && pos < line.len() && line[pos] == '{' {
+            pos += 1u64
+            let ef = true
+            while pos < line.len() {
+                skip_ws(line, mut pos)
+                if pos < line.len() && line[pos] == '}' { pos += 1u64; break }
+                if !ef {
+                    if pos >= line.len() || line[pos] != ',' { break }
+                    pos += 1u64
+                    skip_ws(line, mut pos)
+                }
+                ef = false
+                let ek = std.bytes.Bytes.new()
+                if !parse_json_str(line, mut pos, mut ek) { break }
+                skip_ws(line, mut pos)
+                if pos >= line.len() || line[pos] != ':' { break }
+                pos += 1u64
+                skip_ws(line, mut pos)
+                let val_s: str = ""
+                if parse_json_str(line, mut pos, mut scratch) {
+                    val_s = std.text.from_utf8_lossy(scratch.view_of())
+                } else {
+                    let vs = pos
+                    let _ = skip_json_value(line, mut pos)
+                    val_s = std.text.from_utf8_lossy(line[vs..pos])
+                }
+                h.env.push(KvStr {
+                    key: std.text.from_utf8_lossy(ek.view_of()),
+                    value: val_s,
+                })
+            }
+        } else if bytes_eq_str(kv, "term") && pos < line.len() && line[pos] == '{' {
+            if !parse_term_obj(line, mut pos, mut h, mut scratch) {
+                fail CastError { message: "invalid term object", line: 1u64 }
+            }
+        } else if bytes_eq_str(kv, "theme") {
+            h.theme = parse_theme_obj(line, mut pos, mut scratch)
+        } else if bytes_eq_str(kv, "bloodcast") {
+            h.bloodcast = parse_manifest_at(line, mut pos, mut scratch)
+        } else {
+            let val_start = pos
+            if !skip_json_value(line, mut pos) {
+                fail CastError { message: "invalid header field value", line: 1u64 }
+            }
+            h.extra.push(KvStr {
+                key: std.text.from_utf8_lossy(kv),
+                value: std.text.from_utf8_lossy(line[val_start..pos]),
+            })
+        }
+    }
+    fail CastError { message: "unterminated header object", line: 1u64 }
+}
+
+priv fn parse_event_line(line: [u8], line_no: u64, mut scratch: std.bytes.Bytes) -> CastEvent fails { CastError } {
+    let pos: u64 = 0u64
+    skip_ws(line, mut pos)
+    if pos >= line.len() || line[pos] != '[' {
+        fail CastError { message: "event line must be a JSON array", line: line_no }
+    }
+    pos += 1u64
+    skip_ws(line, mut pos)
+    let .Some(t) = parse_json_f64(line, mut pos) else {
+        fail CastError { message: "invalid event timestamp", line: line_no }
+    }
+    skip_ws(line, mut pos)
+    if pos >= line.len() || line[pos] != ',' {
+        fail CastError { message: "expected ',' after event timestamp", line: line_no }
+    }
+    pos += 1u64
+    skip_ws(line, mut pos)
+    if !parse_json_str(line, mut pos, mut scratch) {
+        fail CastError { message: "invalid event code", line: line_no }
+    }
+    let code = std.text.from_utf8_lossy(scratch.view_of())
+    skip_ws(line, mut pos)
+    if pos >= line.len() || line[pos] != ',' {
+        fail CastError { message: "expected ',' after event code", line: line_no }
+    }
+    pos += 1u64
+    skip_ws(line, mut pos)
+    let data: str = ""
+    if pos < line.len() && line[pos] == '"' {
+        if !parse_json_str(line, mut pos, mut scratch) {
+            fail CastError { message: "invalid event data string", line: line_no }
+        }
+        data = std.text.from_utf8_lossy(scratch.view_of())
+    } else {
+        let ds = pos
+        if !skip_json_value(line, mut pos) {
+            fail CastError { message: "invalid event data value", line: line_no }
+        }
+        data = std.text.from_utf8_lossy(line[ds..pos])
+    }
+    CastEvent { t, code, data }
+}
+
+pub fn is_v1(input: [u8]) -> bool {
+    let whole: Result<CastHeader, CastError> = try parse_header_line(input)
+    whole is .Ok(h) && h.version == 1u64
+}
+
+/// A v1 file is one JSON object. Its `stdout` field lists `[delay, text]` pairs. The result is a v2 cast.
+priv fn parse_v1(h: CastHeader) -> CastFile fails { CastError } {
+    let header = h.dup()
+    header.version = 2u64
+    header.extra = []
+    let events: Vec<CastEvent> = []
+    let scratch = std.bytes.Bytes.new()
+    for x in h.extra {
+        if x.key == "duration" { continue }
+        if x.key != "stdout" {
+            header.extra.push(x.dup())
+            continue
+        }
+        let bs = std.bytes.of_str(x.value)
+        let src = bs.view_of()
+        let clock: f64 = 0.0
+        let pos: u64 = 1u64
+        while pos < src.len() {
+            skip_ws(src, mut pos)
+            if pos < src.len() && src[pos] == ',' {
+                pos += 1u64
+                skip_ws(src, mut pos)
+            }
+            if pos >= src.len() || src[pos] != '[' { break }
+            pos += 1u64
+            skip_ws(src, mut pos)
+            let .Some(dt) = parse_json_f64(src, mut pos) else { fail CastError { message: "invalid v1 delay", line: 1u64 } }
+            skip_ws(src, mut pos)
+            if pos < src.len() && src[pos] == ',' { pos += 1u64 }
+            skip_ws(src, mut pos)
+            if !parse_json_str(src, mut pos, mut scratch) { fail CastError { message: "invalid v1 text", line: 1u64 } }
+            skip_ws(src, mut pos)
+            if pos < src.len() && src[pos] == ']' { pos += 1u64 }
+            clock += dt
+            events.push(CastEvent { t: clock, code: "o", data: std.text.from_utf8_lossy(scratch.view_of()) })
+        }
+    }
+    CastFile { header, events }
+}
+
+pub fn parse_cast(input: [u8]) -> CastFile fails { CastError } {
+    let n = input.len()
+    let pos: u64 = 0u64
+    // Strip optional UTF-8 BOM
+    if n >= 3u64 && input[0] == 0xEFu8 && input[1] == 0xBBu8 && input[2] == 0xBFu8 {
+        pos = 3u64
+    }
+    let line_no: u64 = 0u64
+    let whole: Result<CastHeader, CastError> = try parse_header_line(input[pos..n])
+    if whole is .Ok(h) && h.version == 1u64 { return parse_v1(h)? }
+    let got_header = false
+    let header = CastHeader {}
+    let events: Vec<CastEvent> = []
+    let clock: f64 = 0.0
+    let scratch = std.bytes.Bytes.new()
+    while pos < n {
+        let start = pos
+        while pos < n && input[pos] != '\n' { pos += 1u64 }
+        let end = pos
+        if pos < n && input[pos] == '\n' { pos += 1u64 }
+        if end > start && input[end - 1u64] == '\r' { end -= 1u64 }
+        line_no += 1u64
+        // Skip blank lines
+        let trimmed_s = start
+        while trimmed_s < end && (input[trimmed_s] == ' ' || input[trimmed_s] == '\t') { trimmed_s += 1u64 }
+        if trimmed_s == end { continue }
+        let line = input[trimmed_s..end]
+        if !got_header {
+            header = parse_header_line(line)?
+            if header.version != 2u64 && header.version != 3u64 {
+                fail CastError { message: "asciicast version ${header.version} is not supported (1, 2 and 3 are)", line: 1u64 }
+            }
+            got_header = true
+        } else if line[0] != '#' {
+            let ev = parse_event_line(line, line_no, mut scratch)?
+            if header.version == 3u64 {
+                clock += ev.t
+                ev.t = clock
+            }
+            events.push(ev)
+        }
+    }
+    if !got_header {
+        fail CastError { message: "empty cast file", line: 0u64 }
+    }
+    CastFile { header, events }
+}
+
+pub fn parse_resize_dims(data: str) -> Option<(u64, u64)> {
+    let n = data.len()
+    let sep: u64 = 0u64
+    let found = false
+    while sep < n {
+        let b = data.byte(sep)
+        if b == 'x' || b == 'X' {
+            found = true
+            break
+        }
+        sep += 1u64
+    }
+    if !found || sep == 0u64 || sep + 1u64 >= n { return .None }
+    let w: u64 = 0u64
+    let i: u64 = 0u64
+    while i < sep {
+        let b = data.byte(i)
+        if b < '0' || b > '9' { return .None }
+        w = w * 10u64 + (b - '0').to_u64()
+        i += 1u64
+    }
+    let h: u64 = 0u64
+    i = sep + 1u64
+    while i < n {
+        let b = data.byte(i)
+        if b < '0' || b > '9' { return .None }
+        h = h * 10u64 + (b - '0').to_u64()
+        i += 1u64
+    }
+    if w == 0u64 || h == 0u64 { return .None }
+    .Some((w, h))
+}
+
+priv fn hex_digit_lower(v: u8) -> u8 {
+    if v < 10u8 { '0' + v } else { 'a' + (v - 10u8) }
+}
+
+pub fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    let n = s.len()
+    let i: u64 = 0u64
+    let run_start: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b == '"' || b == '\\' || b < 0x20u8 {
+            if i > run_start {
+                out.push_str_range(s, run_start, i - run_start)
+            }
+            if b == '"' {
+                out.push_byte('\\')
+                out.push_byte('"')
+            } else if b == '\\' {
+                out.push_byte('\\')
+                out.push_byte('\\')
+            } else if b == '\n' {
+                out.push_byte('\\')
+                out.push_byte('n')
+            } else if b == '\r' {
+                out.push_byte('\\')
+                out.push_byte('r')
+            } else if b == '\t' {
+                out.push_byte('\\')
+                out.push_byte('t')
+            } else if b == 0x08u8 {
+                out.push_byte('\\')
+                out.push_byte('b')
+            } else if b == 0x0Cu8 {
+                out.push_byte('\\')
+                out.push_byte('f')
+            } else {
+                out.push_str("\\u00")
+                out.push_byte(hex_digit_lower((b >> 4) & 0x0Fu8))
+                out.push_byte(hex_digit_lower(b & 0x0Fu8))
+            }
+            i += 1u64
+            run_start = i
+        } else {
+            i += 1u64
+        }
+    }
+    if n > run_start {
+        out.push_str_range(s, run_start, n - run_start)
+    }
+    out.push_byte('"')
+}
+
+pub fn push_manifest_json(mut out: std.bytes.Bytes, m: BcManifest) {
+    out.push_str("{\"version\":")
+    out.push_u64(m.version)
+    if m.preset.len() > 0u64 {
+        out.push_str(",\"preset\":")
+        push_json_str(mut out, m.preset)
+    }
+    out.push_str(",\"chapters\":[")
+    let i: u64 = 0u64
+    while i < m.chapters.len() {
+        if i > 0u64 { out.push_byte(',') }
+        let ch = m.chapters[i]
+        out.push_byte('[')
+        push_f64_compact(mut out, ch.t, 3u64)
+        out.push_byte(',')
+        push_json_str(mut out, ch.label)
+        out.push_byte(']')
+        i += 1u64
+    }
+    out.push_str("],\"markers\":[")
+    i = 0u64
+    while i < m.markers.len() {
+        if i > 0u64 { out.push_byte(',') }
+        let mk = m.markers[i]
+        out.push_str("{\"t\":")
+        push_f64_compact(mut out, mk.t, 3u64)
+        out.push_str(",\"kind\":")
+        push_json_str(mut out, mk.kind)
+        out.push_str(",\"label\":")
+        push_json_str(mut out, mk.label)
+        out.push_str(",\"color\":")
+        push_json_str(mut out, mk.color)
+        out.push_byte('}')
+        i += 1u64
+    }
+    out.push_str("],\"commands\":[")
+    i = 0u64
+    while i < m.commands.len() {
+        if i > 0u64 { out.push_byte(',') }
+        let cm = m.commands[i]
+        out.push_str("{\"t\":")
+        push_f64_compact(mut out, cm.t, 3u64)
+        out.push_str(",\"cmd\":")
+        push_json_str(mut out, cm.cmd)
+        out.push_byte('}')
+        i += 1u64
+    }
+    out.push_str("],\"rules\":{\"collapse_stasis_ms\":")
+    out.push_u64(m.rules.collapse_stasis_ms)
+    out.push_str(",\"stasis_speed\":")
+    push_f64_compact(mut out, m.rules.stasis_speed, 2u64)
+    out.push_str("}}")
+}
+
+pub fn write_manifest_json(m: BcManifest) -> str {
+    let out = std.bytes.Bytes.new()
+    push_manifest_json(mut out, m)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn push_theme(mut out: std.bytes.Bytes, th: CastTheme) {
+    out.push_str(",\"theme\":{")
+    let first = true
+    if th.fg.len() > 0u64 {
+        out.push_str("\"fg\":")
+        push_json_str(mut out, th.fg)
+        first = false
+    }
+    if th.bg.len() > 0u64 {
+        if !first { out.push_byte(',') }
+        out.push_str("\"bg\":")
+        push_json_str(mut out, th.bg)
+        first = false
+    }
+    if th.palette.len() > 0u64 {
+        if !first { out.push_byte(',') }
+        out.push_str("\"palette\":")
+        push_json_str(mut out, th.palette)
+    }
+    out.push_byte('}')
+}
+
+/// Writes the version in the header. For v3 the rounding error of each gap goes to the next one, so times don't drift.
+/// A time in whole microseconds, so that v3 gaps add up without drifting.
+pub fn event_us(t: f64) -> u64 { if t > 0.0 { (t * 1000000.0 + 0.5).to_u64() } else { 0u64 } }
+
+/// One event line. `t` is the time since the start in v2, and since the event before in v3.
+pub fn push_event(mut out: std.bytes.Bytes, t: f64, code: str, data: str) {
+    out.push_byte('[')
+    push_f64_compact(mut out, t, 6u64)
+    out.push_str(", ")
+    push_json_str(mut out, code)
+    out.push_str(", ")
+    push_json_str(mut out, data)
+    out.push_str("]\n")
+}
+
+pub fn write_cast(cast: CastFile) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(256u64 + cast.events.len() * 32u64)
+    let h = cast.header
+    out.push_str("{\"version\":")
+    out.push_u64(h.version)
+    let v3 = h.version == 3u64
+    out.push_str(if v3 { ",\"term\":{\"cols\":" } else { ",\"width\":" })
+    out.push_u64(h.width)
+    out.push_str(if v3 { ",\"rows\":" } else { ",\"height\":" })
+    out.push_u64(h.height)
+    if v3 {
+        let ti: u64 = 0u64
+        while ti < h.term_extra.len() {
+            out.push_byte(',')
+            push_json_str(mut out, h.term_extra[ti].key)
+            out.push_byte(':')
+            out.push_str(h.term_extra[ti].value)
+            ti += 1u64
+        }
+        if h.theme.present { push_theme(mut out, h.theme) }
+        out.push_byte('}')
+    }
+    if h.has_timestamp {
+        out.push_str(",\"timestamp\":")
+        out.push_i64(h.timestamp)
+    }
+    if h.has_idle_time_limit {
+        out.push_str(",\"idle_time_limit\":")
+        push_f64_compact(mut out, h.idle_time_limit, 3u64)
+    }
+    if h.has_title {
+        out.push_str(",\"title\":")
+        push_json_str(mut out, h.title)
+    }
+    if h.has_command {
+        out.push_str(",\"command\":")
+        push_json_str(mut out, h.command)
+    }
+    if h.env.len() > 0u64 {
+        out.push_str(",\"env\":{")
+        let ei: u64 = 0u64
+        while ei < h.env.len() {
+            if ei > 0u64 { out.push_byte(',') }
+            push_json_str(mut out, h.env[ei].key)
+            out.push_byte(':')
+            push_json_str(mut out, h.env[ei].value)
+            ei += 1u64
+        }
+        out.push_byte('}')
+    }
+    if h.theme.present && !v3 { push_theme(mut out, h.theme) }
+    let xi: u64 = 0u64
+    while xi < h.extra.len() {
+        out.push_byte(',')
+        push_json_str(mut out, h.extra[xi].key)
+        out.push_byte(':')
+        out.push_str(h.extra[xi].value)
+        xi += 1u64
+    }
+    if h.bloodcast.present {
+        out.push_str(",\"bloodcast\":")
+        push_manifest_json(mut out, h.bloodcast)
+    }
+    out.push_str("}\n")
+    let i: u64 = 0u64
+    let last_us: u64 = 0u64
+    while i < cast.events.len() {
+        let ev = cast.events[i]
+        if v3 {
+            let us = event_us(ev.t)
+            if us < last_us { us = last_us }
+            push_event(mut out, (us - last_us).to_f64() / 1000000.0, ev.code, ev.data)
+            last_us = us
+        } else {
+            push_event(mut out, ev.t, ev.code, ev.data)
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn cast_duration(cast: CastFile) -> f64 {
+    let n = cast.events.len()
+    if n == 0u64 { 0.0 } else { cast.events[n - 1u64].t }
+}
+
+/// A plain loop, because `std.bytes.eq` adds over 1 KB to the player WASM.
+pub fn same_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}

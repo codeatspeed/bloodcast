@@ -1,0 +1,40 @@
+---
+// Options for the player, and the HTML that gives them.
+const base = import.meta.env.BASE_URL.replace(/\/?$/, "/");
+const themes = ["pulse", "asciinema", "catppuccin", "dracula", "gruvbox", "monokai", "nord", "seti", "solarized-dark", "solarized-light", "tango", "tokyo-night"];
+const options = [["chrome", "Title and search", true], ["loop", "Repeat", false], ["controls=\"auto\"", "Hide the controls", false], ["cursor-mode=\"blinking\"", "Blinking cursor", false]] as const;
+---
+<section class="wrap" id="embed">
+  <div class="set">
+    <label>Colors<select>{themes.map((t) => <option>{t}</option>)}</select></label>
+    {options.map(([attr, name, on]) => <label class="on"><input type="checkbox" value={attr} checked={on} />{name}</label>)}
+  </div>
+  <blood-cast src={`${base}casts/demo.cast`} chrome no-hash cols="72" rows="18" fit="width" poster="npt:6.4"></blood-cast>
+  <pre class="shell" data-copy></pre>
+</section>
+
+<style>
+  section { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1.3rem; }
+  .set { display: flex; flex-wrap: wrap; align-items: center; gap: 0.8rem 1.8rem; }
+  label { display: flex; align-items: center; gap: 0.6rem; font-weight: 500; }
+  select { min-height: 2.7rem; padding: 0 0.8rem; border: 1px solid var(--line); border-radius: 0.6rem; background: var(--panel); }
+  input { width: 1.15rem; height: 1.15rem; margin: 0; accent-color: var(--red); }
+  blood-cast { max-width: 66rem; }
+</style>
+
+<script>
+  const at = document.querySelector<HTMLElement>("#embed")!;
+  const player = at.querySelector("blood-cast")!, theme = at.querySelector("select")!, code = at.querySelector("pre")!;
+  const boxes = [...at.querySelectorAll<HTMLInputElement>("input")];
+  const show = () => {
+    const attrs = theme.value === "pulse" ? [] : [`theme="${theme.value}"`];
+    player.setAttribute("theme", theme.value);
+    for (const box of boxes) {
+      const [name, value = ""] = box.value.replaceAll('"', "").split("=");
+      if (box.checked) { player.setAttribute(name, value); attrs.push(box.value); } else player.removeAttribute(name);
+    }
+    code.textContent = `<script type="module" src="blood-cast.min.js"></` + `script>\n<blood-cast ${['src="demo.cast"', ...attrs].join(" ")}></blood-cast>`;
+  };
+  at.addEventListener("change", show);
+  show();
+</script>

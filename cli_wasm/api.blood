@@ -1,0 +1,49 @@
+/// The same commands as the native program, for every computer without one. `npm/wasm.js` runs this in Node.js.
+namespace bloodcast.cli_wasm
+
+/// Provided by JavaScript.
+extern service Node {
+    /// Reads a file and keeps it. Returns its length, or -1.
+    fn load(path: [u8]) -> i64 = "bcc_load"
+    /// Copies the file that `load` kept.
+    fn take(mut out: [u8]) = "bcc_take"
+    fn write(path: [u8], data: [u8]) -> i32 = "bcc_write"
+    fn note(line: [u8]) = "bcc_note"
+    fn now_us() -> f64 = "bcc_now_us"
+}
+
+layer NodeIo: bloodcast.commands.Io needs { Node } {
+    fn read(path: str) -> Option<Vec<u8>> {
+        let p = std.bytes.of_str(path)
+        let n = Node.load(p.view_of())
+        if n < 0i64 { return .None }
+        let out: Vec<u8> = Vec.filled<u8>(n.to_u64(), 0u8)
+        if n > 0i64 { Node.take(mut out) }
+        .Some(out)
+    }
+    fn write(path: str, data: [u8]) -> bool {
+        let p = std.bytes.of_str(path)
+        Node.write(p.view_of(), data) == 0i32
+    }
+    fn note(line: str) {
+        let l = std.bytes.of_str(line)
+        Node.note(l.view_of())
+    }
+    fn now_us() -> u64 { Node.now_us().to_u64() }
+}
+
+/// `args` holds the arguments, each ended by a zero byte. Returns the exit status.
+@export("bcc_run")
+pub fn bcc_run(args: [u8]) -> u32 needs { Node } {
+    let list: Vec<str> = []
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < args.len() {
+        if args[i] == 0u8 {
+            list.push(std.text.from_utf8_lossy(args[start..i]))
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    provide { NodeIo } { bloodcast.commands.run(list.view_of()).to_u32() }
+}

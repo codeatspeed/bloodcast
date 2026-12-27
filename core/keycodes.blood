@@ -1,0 +1,153 @@
+/// Keys that a terminal sent as codes. Kitty, Ghostty, iTerm2 and others write "g" as `ESC [ 103 u` once a program asks for it,
+/// so a key typed there would stay in the recording, spelled in numbers, where no search for text finds it.
+namespace core
+
+/// What shift makes of a key on a US keyboard, for terminals that don't say it.
+priv fn with_shift(c: u64) -> u64 {
+    if c >= 97u64 && c <= 122u64 { return c - 32u64 }
+    let from: [u8] = b"1234567890-=[]\\;',./`"
+    let to: [u8] = b"!@#$%^&*()_+{}|:\"<>?~"
+    let i: u64 = 0u64
+    while i < from.len() {
+        if from[i].to_u64() == c { return to[i].to_u64() }
+        i += 1u64
+    }
+    c
+}
+
+priv fn push_code_point(mut out: Vec<u8>, c: u64) {
+    if c < 0x80u64 {
+        out.push(c.to_u8())
+    } else if c < 0x800u64 {
+        out.push((0xC0u64 | (c >> 6)).to_u8())
+        out.push((0x80u64 | (c & 0x3Fu64)).to_u8())
+    } else if c < 0x10000u64 {
+        out.push((0xE0u64 | (c >> 12)).to_u8())
+        out.push((0x80u64 | ((c >> 6) & 0x3Fu64)).to_u8())
+        out.push((0x80u64 | (c & 0x3Fu64)).to_u8())
+    } else {
+        out.push((0xF0u64 | (c >> 18)).to_u8())
+        out.push((0x80u64 | ((c >> 12) & 0x3Fu64)).to_u8())
+        out.push((0x80u64 | ((c >> 6) & 0x3Fu64)).to_u8())
+        out.push((0x80u64 | (c & 0x3Fu64)).to_u8())
+    }
+}
+
+/// Writes the key in `ESC [ params last` as text. False when it isn't the code of a character.
+priv fn push_key(mut out: Vec<u8>, params: [u8], last: u8) -> bool {
+    // key : shifted ; modifiers : event ; text, or 27 ; modifiers ; key.
+    let v: [u64; 6] = [0u64, 0u64, 1u64, 1u64, 0u64, 0u64]
+    let field: u64 = 0u64
+    let part: u64 = 0u64
+    let fresh = true
+    for c in params {
+        if c == ';' {
+            field += 1u64
+            part = 0u64
+            fresh = true
+        } else if c == ':' {
+            part += 1u64
+            fresh = true
+        } else if c >= '0' && c <= '9' {
+            if field < 3u64 && part < 2u64 {
+                let at = field * 2u64 + part
+                if fresh { v[at] = 0u64 }
+                fresh = false
+                if v[at] < 10000000u64 { v[at] = v[at] * 10u64 + (c - '0').to_u64() }
+            }
+        } else {
+            return false
+        }
+    }
+    let key = v[0]
+    let text = v[4]
+    if last == '~' {
+        if key != 27u64 || field < 2u64 { return false }
+        key = v[4]
+        text = 0u64
+    }
+    // Shift, ctrl and the like on their own. Between the letters of a secret they would show which are capitals.
+    if key >= 57441u64 && key <= 57454u64 { return true }
+    // 57344 to 63743 are keys without a character.
+    if key == 0u64 || key > 0x10FFFFu64 || (key >= 0xD800u64 && key <= 0xF8FFu64) || v[2] == 0u64 { return false }
+    // Letting go of a key says its name again.
+    if v[3] == 3u64 { return true }
+    let held = v[2] - 1u64
+    let alt = (held & 2u64) != 0u64
+    if (held & 4u64) != 0u64 && key >= 64u64 && key < 128u64 {
+        if alt { out.push(0x1Bu8) }
+        out.push((key & 31u64).to_u8())
+        return true
+    }
+    if alt { out.push(0x1Bu8) }
+    if text > 0u64 && text <= 0x10FFFFu64 && !(text >= 0xD800u64 && text < 0xE000u64) {
+        key = text
+    } else if (held & 1u64) != 0u64 {
+        key = if v[1] > 0u64 && v[1] <= 0x10FFFFu64 && !(v[1] >= 0xD800u64 && v[1] < 0xE000u64) { v[1] } else { with_shift(key) }
+    } else if (held & 64u64) != 0u64 && key >= 97u64 && key <= 122u64 {
+        key -= 32u64
+    }
+    push_code_point(mut out, key)
+    true
+}
+
+/// `held` and `data` with key codes as text. `held` keeps a code that goes on in the next event.
+priv fn keys_as_text(mut held: Vec<u8>, data: [u8]) -> str {
+    let b: Vec<u8> = []
+    for c in held { b.push(c) }
+    for c in data { b.push(c) }
+    held = []
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < b.len() {
+        if b[i] == 0x1Bu8 && i + 1u64 < b.len() && b[i + 1u64] == '[' {
+            let j = i + 2u64
+            while j < b.len() && b[j] >= 0x30u8 && b[j] <= 0x3Bu8 { j += 1u64 }
+            if j == b.len() {
+                while i < j {
+                    held.push(b[i])
+                    i += 1u64
+                }
+                break
+            }
+            if (b[j] == 'u' || b[j] == '~') && push_key(mut out, b.view_of()[i + 2u64..j], b[j]) {
+                i = j + 1u64
+                continue
+            }
+        }
+        out.push(b[i])
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn has_key_codes(cast: CastFile) -> bool {
+    for e in cast.events {
+        if e.code == "i" && e.data.contains("\x1b[") { return true }
+    }
+    false
+}
+
+/// The recording with the keys that were sent as codes written as plain text.
+pub fn with_plain_keys(cast: CastFile) -> CastFile {
+    let events: Vec<CastEvent> = Vec.with_capacity<CastEvent>(cast.events.len())
+    let held: Vec<u8> = []
+    let last: f64 = 0.0
+    for e in cast.events {
+        if e.code != "i" {
+            events.push(e.dup())
+            continue
+        }
+        last = e.t
+        let bs = std.bytes.of_str(e.data)
+        let data = keys_as_text(mut held, bs.view_of())
+        if data.len() > 0u64 { events.push(CastEvent { t: e.t, code: "i", data }) }
+    }
+    if held.len() > 0u64 {
+        let at: u64 = events.len()
+        while at > 0u64 && events[at - 1u64].t > last { at -= 1u64 }
+        let rest = CastEvent { t: last, code: "i", data: std.text.from_utf8_lossy(held.view_of()) }
+        try { events.insert(at, rest)? } catch { std.NotFound { .. } => {} }
+    }
+    CastFile { header: cast.header.dup(), events }
+}

@@ -1,0 +1,103 @@
+/// What the commands need from the computer, and the entry point both builds share:
+/// `cli/` backs `Io` with the real system, `cli_wasm/` with Node.js.
+namespace bloodcast.commands
+
+pub service Io {
+    fn read(path: str) -> Option<Vec<u8>>
+    /// An empty path is standard output.
+    fn write(path: str, data: [u8]) -> bool
+    /// One line on standard error.
+    fn note(line: str)
+    fn now_us() -> u64
+}
+
+priv fn read_input(path: str) -> Option<Vec<u8>> needs { Io } {
+    let data = Io.read(path)
+    if data is .None { Io.note("bloodcast: cannot read ${path}") }
+    data
+}
+
+priv fn save(path: str, data: [u8]) -> bool needs { Io } {
+    if Io.write(path, data) { return true }
+    Io.note(if path.len() == 0u64 { "bloodcast: cannot write to standard output" } else { "bloodcast: cannot write ${path}" })
+    false
+}
+
+/// Opens a recording for searching. The small parser reads v2 and v3; v1 goes through the full one.
+priv fn open_lite(data: [u8]) -> Option<core.LiteCast> {
+    let lite = core.parse_cast_lite(data)
+    if lite is .Some(_) { return lite }
+    let full = core.parse_cast(data) catch { core.CastError { .. } => return .None }
+    let v2 = core.write_cast(full)
+    core.parse_cast_lite(v2.view_of())
+}
+
+/// Runs one command and returns the exit status.
+pub fn run(args: [str]) -> u8 needs { Io } {
+    if args.len() == 0u64 {
+        print_usage()
+        return 2u8
+    }
+    let sub = args[0]
+    let rest = args[1..args.len()]
+    if sub == "patch" { cmd_patch(rest) }
+    else if sub == "convert" { cmd_convert(rest) }
+    else if sub == "search" { cmd_search(rest) }
+    else if sub == "runbook" { cmd_runbook(rest) }
+    else if sub == "poster" { cmd_poster(rest) }
+    else if sub == "bundle" { cmd_bundle(rest) }
+    else if sub == "--version" || sub == "-V" {
+        let v = std.bytes.of_str("bloodcast 0.1.0\n")
+        if save("", v.view_of()) { 0u8 } else { 1u8 }
+    } else if sub == "--help" || sub == "-h" || sub == "help" {
+        print_usage()
+        0u8
+    } else if sub == "rec" || sub == "record" || sub == "play" || sub == "cat" {
+        // The native program answers these before it gets here. See `term/`.
+        Io.note("bloodcast: '${sub}' works only on Linux and on a Mac with Apple silicon")
+        1u8
+    } else {
+        Io.note("bloodcast: unknown subcommand '${sub}'")
+        print_usage()
+        2u8
+    }
+}
+
+/// Rewrites a recording as asciicast v2 or v3. v1 can be read, not written.
+priv fn cmd_convert(args: [str]) -> u8 needs { Io } {
+    let usage = "usage: bloodcast convert <in.cast> --to v2|v3 [-o out.cast]"
+    if args.len() == 0u64 {
+        Io.note(usage)
+        return 2u8
+    }
+    let out_path: str = ""
+    let to: u64 = 0u64
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--to" && i + 1u64 < args.len() && (args[i + 1u64] == "v2" || args[i + 1u64] == "v3") {
+            to = if args[i + 1u64] == "v2" { 2u64 } else { 3u64 }
+            i += 2u64
+        } else if (a == "-o" || a == "--output") && i + 1u64 < args.len() {
+            out_path = args[i + 1u64].clone()
+            i += 2u64
+        } else {
+            Io.note(usage)
+            return 2u8
+        }
+    }
+    if to == 0u64 {
+        Io.note(usage)
+        return 2u8
+    }
+    let .Some(bytes) = read_input(args[0]) else { return 1u8 }
+    let cast = core.parse_cast(bytes.view_of()) catch {
+        core.CastError { message, line } => {
+            Io.note("bloodcast convert: parse error line ${line}: ${message}")
+            return 1u8
+        }
+    }
+    cast.header.version = to
+    let out = core.write_cast(cast)
+    if save(out_path, out.view_of()) { 0u8 } else { 1u8 }
+}

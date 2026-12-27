@@ -1,0 +1,433 @@
+/// The `bloodcast` commands: patch, convert, search, runbook, poster and bundle.
+namespace bloodcast.commands
+
+priv fn fmt_secs(t: f64) -> str {
+    let out = std.bytes.Bytes.new()
+    core.push_f64_compact(mut out, t, 2u64)
+    out.push_byte('s')
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn fmt_mmss(t: f64) -> str {
+    let total = if t < 0.0 { 0u64 } else { t.to_u64() }
+    let m = total / 60u64
+    let s = total % 60u64
+    let out = std.bytes.Bytes.new()
+    out.push_u64(m)
+    out.push_byte(':')
+    if s < 10u64 { out.push_byte('0') }
+    out.push_u64(s)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn html_escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '<' { out.push_str("&lt;") }
+        else if b == '>' { out.push_str("&gt;") }
+        else if b == '&' { out.push_str("&amp;") }
+        else if b == '"' { out.push_str("&quot;") }
+        else { out.push_byte(b) }
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn build_runbook_md(cast_in: core.CastFile) -> str {
+    let cast = if cast_in.header.bloodcast.commands.len() == 0u64 && cast_in.header.bloodcast.chapters.len() == 0u64 {
+        let res = core.patch_cast(cast_in, core.preset_config("tutorial"))
+        res.cast
+    } else {
+        cast_in.dup()
+    }
+    let m = cast.header.bloodcast
+    let title = if cast.header.title.len() > 0u64 { cast.header.title.clone() } else { "Session Runbook" }
+    let dur = core.cast_duration(cast)
+    let out = std.bytes.Bytes.with_capacity(2048u64)
+    out.push_str("# ")
+    out.push_str(title)
+    out.push_str(" — Runbook\n\n")
+    out.push_str("| Property | Value |\n|---|---|\n")
+    out.push_str("| Terminal | ")
+    out.push_u64(cast.header.width)
+    out.push_str("x")
+    out.push_u64(cast.header.height)
+    out.push_str(" |\n| Duration | ")
+    out.push_str(fmt_secs(dur))
+    out.push_str(" |\n| Events | ")
+    out.push_u64(cast.events.len())
+    out.push_str(" |\n")
+    if m.preset.len() > 0u64 {
+        out.push_str("| Preset | `")
+        out.push_str(m.preset)
+        out.push_str("` |\n")
+    }
+    out.push_str("\n## Chapters\n\n")
+    if m.chapters.len() == 0u64 {
+        out.push_str("_No chapters recorded._\n")
+    } else {
+        for ch in m.chapters {
+            out.push_str("- **[")
+            out.push_str(fmt_mmss(ch.t))
+            out.push_str("]** ")
+            out.push_str(ch.label)
+            out.push_byte('\n')
+        }
+    }
+    out.push_str("\n## Commands\n\n")
+    if m.commands.len() == 0u64 {
+        out.push_str("_No shell commands extracted._\n")
+    } else {
+        for cm in m.commands {
+            out.push_str("### `")
+            out.push_str(fmt_mmss(cm.t))
+            out.push_str("` (`")
+            out.push_str(fmt_secs(cm.t))
+            out.push_str("`)\n\n```sh\n")
+            out.push_str(cm.cmd)
+            out.push_str("\n```\n\n")
+        }
+    }
+    if m.markers.len() > 0u64 {
+        out.push_str("## Errors & Markers\n\n")
+        for mk in m.markers {
+            out.push_str("- **[")
+            out.push_str(fmt_mmss(mk.t))
+            out.push_str("]** `")
+            out.push_str(mk.kind)
+            out.push_str("` — ")
+            out.push_str(mk.label)
+            out.push_byte('\n')
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn build_bundle_html(cast_bytes: [u8], title: str, theme: str, chrome: bool) -> str {
+    let cast_gz = std.compress.gzip.compress(cast_bytes)
+    let cast_b64 = std.enc.base64_str(cast_gz.view_of(), .Standard)
+    let wasm_b64 = embedded_wasm_gz_b64()
+    let js_b64 = embedded_player_js_gz_b64()
+    let esc_title = html_escape(title)
+    let esc_theme = html_escape(theme)
+    let chrome_attr = if chrome { " chrome" } else { "" }
+
+    let out = std.bytes.Bytes.with_capacity(wasm_b64.len() + js_b64.len() + cast_b64.len() + 2048u64)
+    out.push_str("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>")
+    out.push_str(esc_title)
+    out.push_str("</title><style>*{box-sizing:border-box}html,body{margin:0;padding:0;min-height:100vh;background:#050506;color:#dcdce1;font-family:ui-sans-serif,system-ui,-apple-system,sans-serif;display:flex;align-items:center;justify-content:center}.shell{width:min(1040px,94vw);padding:24px 0}.meta{display:flex;justify-content:space-between;align-items:center;margin-top:10px;font-size:12px;opacity:.65}.loading{text-align:center;padding:48px;font-family:ui-monospace,monospace;opacity:.75}</style></head><body><main class=\"shell\"><blood-cast id=\"bc\" theme=\"")
+    out.push_str(esc_theme)
+    out.push_str("\"")
+    out.push_str(chrome_attr)
+    out.push_str("><div class=\"loading\">Booting Bloodcast WASM player...</div></blood-cast><div class=\"meta\"><span>")
+    out.push_str(esc_title)
+    out.push_str("</span><span>Offline self-contained bundle · Zero external requests</span></div></main><script>(async()=>{const b64=s=>Uint8Array.from(atob(s),c=>c.charCodeAt(0));const gz=async s=>{const ds=new DecompressionStream('gzip');const w=ds.writable.getWriter();w.write(b64(s));w.close();return new Uint8Array(await new Response(ds.readable).arrayBuffer())};const JS_GZ=\"")
+    out.push_str(js_b64)
+    out.push_str("\";const WASM_GZ=\"")
+    out.push_str(wasm_b64)
+    out.push_str("\";const CAST_GZ=\"")
+    out.push_str(cast_b64)
+    out.push_str("\";const[jsU8,wasmU8,castU8]=await Promise.all([gz(JS_GZ),gz(WASM_GZ),gz(CAST_GZ)]);(new Function(new TextDecoder().decode(jsU8)))();const el=document.getElementById('bc');await el.loadBytes(castU8,wasmU8);})();</script></body></html>\n")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn cmd_patch(args: [str]) -> u8 needs { Io } {
+    if args.len() == 0u64 {
+        Io.note("usage: bloodcast patch <in.cast> [--preset NAME] [--scrub] [--scrub-pii] [--scrub-entropy] [--redact STR]... [--stasis-ms N] [--stasis-speed F] [-o out.cast]")
+        return 2u8
+    }
+    let in_path = args[0]
+    let out_path: str = ""
+    let preset_name: str = "tutorial"
+    let force_scrub = false
+    let force_pii = false
+    let force_entropy = false
+    let redacts: Vec<str> = []
+    let has_stasis_ms = false
+    let stasis_ms: u64 = 1500u64
+    let has_stasis_speed = false
+    let stasis_speed: f64 = 12.0
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--preset" && i + 1u64 < args.len() {
+            preset_name = args[i + 1u64].clone()
+            i += 2u64
+        } else if (a == "-o" || a == "--output") && i + 1u64 < args.len() {
+            out_path = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--scrub" {
+            force_scrub = true
+            i += 1u64
+        } else if a == "--scrub-pii" {
+            force_pii = true
+            i += 1u64
+        } else if a == "--scrub-entropy" {
+            force_entropy = true
+            i += 1u64
+        } else if a == "--redact" && i + 1u64 < args.len() {
+            redacts.push(args[i + 1u64].clone())
+            i += 2u64
+        } else if a == "--stasis-ms" && i + 1u64 < args.len() {
+            stasis_ms = std.num.parse_u64(args[i + 1u64]) catch { std.Malformed { .. } => 1500u64, std.Overflow { .. } => 1500u64 }
+            has_stasis_ms = true
+            i += 2u64
+        } else if a == "--stasis-speed" && i + 1u64 < args.len() {
+            let bs = std.bytes.of_str(args[i + 1u64])
+            if core.parse_f64_fast(bs.view_of()) is .Some(v) {
+                stasis_speed = v
+                has_stasis_speed = true
+            }
+            i += 2u64
+        } else {
+            Io.note("bloodcast patch: unknown flag ${a}")
+            return 2u8
+        }
+    }
+    if !core.is_preset(preset_name) {
+        Io.note("bloodcast patch: unknown preset '${preset_name}' (use tutorial, ci, incident, agent, sec, demo or none)")
+        return 2u8
+    }
+    let .Some(bytes) = read_input(in_path) else { return 1u8 }
+    let cast = core.parse_cast(bytes.view_of()) catch {
+        core.CastError { message, line } => {
+            Io.note("bloodcast patch: parse error line ${line}: ${message}")
+            return 1u8
+        }
+    }
+    let cfg = core.preset_config(preset_name)
+    if force_scrub { cfg.scrub_secrets = true }
+    if force_pii { cfg.scrub_pii = true }
+    if force_entropy { cfg.scrub_high_entropy = true }
+    if has_stasis_ms { cfg.collapse_stasis_ms = stasis_ms }
+    if has_stasis_speed { cfg.stasis_speed = stasis_speed }
+    for r in redacts { cfg.custom_redacts.push(r.clone()) }
+    let res = core.patch_cast(cast, cfg)
+    let out_bytes = core.write_cast(res.cast)
+    if !save(out_path, out_bytes.view_of()) { return 1u8 }
+    if !cfg.scrub_secrets { Io.note("note: secrets were not scrubbed; add --scrub") }
+    let m = res.cast.header.bloodcast
+    Io.note("patched (${m.preset}): ${fmt_secs(res.orig_duration)} -> ${fmt_secs(res.new_duration)} | redactions=${res.scrub_count} chapters=${m.chapters.len()} markers=${m.markers.len()} commands=${m.commands.len()}")
+    0u8
+}
+
+priv fn cmd_search(args: [str]) -> u8 needs { Io } {
+    if args.len() < 2u64 {
+        Io.note("usage: bloodcast search <file.cast> \"<query>\" [--limit N] [--json]")
+        return 2u8
+    }
+    let in_path = args[0]
+    let query = args[1]
+    let limit: u64 = 20u64
+    let as_json = false
+    let i: u64 = 2u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--limit" && i + 1u64 < args.len() {
+            limit = std.num.parse_u64(args[i + 1u64]) catch { std.Malformed { .. } => 20u64, std.Overflow { .. } => 20u64 }
+            i += 2u64
+        } else if a == "--json" {
+            as_json = true
+            i += 1u64
+        } else {
+            i += 1u64
+        }
+    }
+    let .Some(bytes) = read_input(in_path) else { return 1u8 }
+    let .Some(lc) = open_lite(bytes.view_of()) else {
+        Io.note("bloodcast search: invalid .cast file")
+        return 1u8
+    }
+    let idx = core.build_index_lite(lc)
+    let qb = std.bytes.of_str(query)
+    let t0 = Io.now_us()
+    let hits = core.search_index_lite(idx, qb.view_of(), limit)
+    let elapsed_us = Io.now_us() - t0
+    let out = std.bytes.Bytes.new()
+    if as_json {
+        out.push_byte('[')
+        let hi: u64 = 0u64
+        while hi < hits.len() {
+            if hi > 0u64 { out.push_byte(',') }
+            let h = hits[hi]
+            out.push_str("{\"t\":")
+            core.push_f64_compact(mut out, h.t, 3u64)
+            out.push_str(",\"row\":")
+            out.push_u64(h.row)
+            out.push_str(",\"col\":")
+            out.push_u64(h.col)
+            out.push_str(",\"score\":")
+            out.push_i64(h.score)
+            out.push_str(",\"snippet\":")
+            core.push_json_bytes(mut out, h.snippet.view_of())
+            out.push_byte('}')
+            hi += 1u64
+        }
+        out.push_str("]\n")
+    } else {
+        for h in hits {
+            out.push_byte('[')
+            out.push_str(fmt_mmss(h.t))
+            out.push_str(" r")
+            out.push_u64(h.row)
+            out.push_str(":c")
+            out.push_u64(h.col)
+            out.push_str(" s=")
+            out.push_i64(h.score)
+            out.push_str("] ")
+            out.push_bytes(h.snippet.view_of())
+            out.push_byte('\n')
+        }
+        Io.note("${hits.len()} hit(s) in ${elapsed_us} us")
+    }
+    if !save("", out.view_of()) { return 1u8 }
+    0u8
+}
+
+priv fn cmd_runbook(args: [str]) -> u8 needs { Io } {
+    if args.len() == 0u64 {
+        Io.note("usage: bloodcast runbook <file.cast> [-o runbook.md]")
+        return 2u8
+    }
+    let in_path = args[0]
+    let out_path: str = ""
+    let i: u64 = 1u64
+    while i < args.len() {
+        if (args[i] == "-o" || args[i] == "--output") && i + 1u64 < args.len() {
+            out_path = args[i + 1u64].clone()
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+    let .Some(bytes) = read_input(in_path) else { return 1u8 }
+    let cast = core.parse_cast(bytes.view_of()) catch {
+        core.CastError { message, line } => {
+            Io.note("bloodcast runbook: parse error line ${line}: ${message}")
+            return 1u8
+        }
+    }
+    let md = build_runbook_md(cast)
+    let md_bytes = std.bytes.of_str(md)
+    if !save(out_path, md_bytes.view_of()) { return 1u8 }
+    0u8
+}
+
+priv fn cmd_poster(args: [str]) -> u8 needs { Io } {
+    if args.len() == 0u64 {
+        Io.note("usage: bloodcast poster <file.cast> [--at SEC] [--theme NAME] [--chrome|--no-chrome] [--title STR] [--cursor] [-o poster.svg]")
+        return 2u8
+    }
+    let in_path = args[0]
+    let out_path: str = ""
+    let theme: str = "pulse"
+    let chrome = false
+    let title_override: str = ""
+    let has_at = false
+    let at_sec: f64 = 0.0
+    let show_cursor = false
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--at" && i + 1u64 < args.len() {
+            let bs = std.bytes.of_str(args[i + 1u64])
+            if core.parse_f64_fast(bs.view_of()) is .Some(v) {
+                at_sec = v
+                has_at = true
+            }
+            i += 2u64
+        } else if a == "--theme" && i + 1u64 < args.len() {
+            theme = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--title" && i + 1u64 < args.len() {
+            title_override = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--chrome" {
+            chrome = true
+            i += 1u64
+        } else if a == "--no-chrome" {
+            chrome = false
+            i += 1u64
+        } else if a == "--cursor" {
+            show_cursor = true
+            i += 1u64
+        } else if (a == "-o" || a == "--output") && i + 1u64 < args.len() {
+            out_path = args[i + 1u64].clone()
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+    let .Some(bytes) = read_input(in_path) else { return 1u8 }
+    let cast = core.parse_cast(bytes.view_of()) catch {
+        core.CastError { message, line } => {
+            Io.note("bloodcast poster: parse error line ${line}: ${message}")
+            return 1u8
+        }
+    }
+    let idx = core.build_index(cast)
+    let target = if has_at { at_sec } else { core.pick_best_poster_time(idx) }
+    let (term, _) = core.seek_to_time(cast, idx, target)
+    let title = if title_override.len() > 0u64 { title_override } else { cast.header.title.clone() }
+    let opts = core.SvgOptions { theme, chrome, title, show_cursor, font_size: 14u64 }
+    let svg = core.render_svg(term, cast.header.theme, cast.header.theme.present, opts)
+    let sb = std.bytes.of_str(svg)
+    if !save(out_path, sb.view_of()) { return 1u8 }
+    0u8
+}
+
+priv fn cmd_bundle(args: [str]) -> u8 needs { Io } {
+    if args.len() == 0u64 {
+        Io.note("usage: bloodcast bundle <file.cast> [--theme NAME] [--chrome|--no-chrome] [--title STR] [-o report.html]")
+        return 2u8
+    }
+    let in_path = args[0]
+    let out_path: str = ""
+    let theme: str = "pulse"
+    let chrome = true
+    let title: str = "Bloodcast Recording"
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--theme" && i + 1u64 < args.len() {
+            theme = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--title" && i + 1u64 < args.len() {
+            title = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--chrome" {
+            chrome = true
+            i += 1u64
+        } else if a == "--no-chrome" {
+            chrome = false
+            i += 1u64
+        } else if (a == "-o" || a == "--output") && i + 1u64 < args.len() {
+            out_path = args[i + 1u64].clone()
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+    let .Some(bytes) = read_input(in_path) else { return 1u8 }
+    let html = build_bundle_html(bytes.view_of(), title, theme, chrome)
+    let hb = std.bytes.of_str(html)
+    if !save(out_path, hb.view_of()) { return 1u8 }
+    Io.note("bundled standalone HTML (${hb.len()} B)")
+    0u8
+}
+
+priv fn print_usage() needs { Io } {
+    Io.note("bloodcast 0.1.0: record a terminal, hide the secrets, cut the waiting, and share it\n")
+    Io.note("Usage:")
+    Io.note("  bloodcast rec     <out.cast> [-c COMMAND] [-t TITLE] [-I] [--scrub]        record a terminal (Mac only)")
+    Io.note("  bloodcast play    <file.cast> [-s SPEED] [-i SECONDS] [-l]                  play in the terminal (Mac only)")
+    Io.note("  bloodcast cat     <file.cast>...                                            print the output (Mac only)")
+    Io.note("  bloodcast patch   <in.cast> [--preset tutorial|ci|incident|agent|sec|demo] [--scrub] [--redact STR] -o <out.cast>")
+    Io.note("  bloodcast convert <in.cast> --to v2|v3 -o <out.cast>")
+    Io.note("  bloodcast search  <file.cast> \"<query>\" [--limit N] [--json]")
+    Io.note("  bloodcast runbook <file.cast> [-o runbook.md]")
+    Io.note("  bloodcast poster  <file.cast> [--at SEC] [--theme pulse|tokyo-night|catppuccin|gruvbox|dracula] [--chrome] -o poster.svg")
+    Io.note("  bloodcast bundle  <file.cast> [--theme NAME] [--chrome] -o report.html")
+}

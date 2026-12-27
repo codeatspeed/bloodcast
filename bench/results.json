@@ -1,0 +1,66 @@
+{
+  "toolchain": {
+    "blood": "0.0.23",
+    "wasmOpt": "134",
+    "asciinema": "2.4.0",
+    "node": "24.24.0"
+  },
+  "stressFixture": {
+    "file": "fixtures/stress-10mb.cast",
+    "bytes": 13142184,
+    "events": 102000,
+    "rawVtBytes": 9913417,
+    "keyframes": 322,
+    "indexedLines": 23135,
+    "durationSec": 2700
+  },
+  "throughput": {
+    "nativePkgVtMbs": 1519.27,
+    "nativePkgVtPasses": 8,
+    "nativePkgVtMs": 49,
+    "nativeVtLiteMbs": 436.66,
+    "nativeVtLitePasses": 8,
+    "nativeVtLiteMs": 173,
+    "wasmCastMbs": 104.38,
+    "wasmVtMbs": 78.73
+  },
+  "latency": {
+    "parseIndexNativeMs": { "min": 69.35, "median": 70.15, "max": 73.56, "runs": 5 },
+    "parseIndexWasmMs": { "min": 120.07, "median": 120.08, "max": 174.57, "runs": 3 },
+    "searchNativeMs": { "min": 0.016, "median": 0.050, "p95": 3.066, "queries": 25, "hits": 500 },
+    "searchWasmMs": { "min": 0.034, "median": 0.078, "p95": 4.194, "queries": 25, "hits": 500 },
+    "seekNativeMs": { "min": 0.003, "median": 0.038, "p95": 0.065, "runs": 50 },
+    "seekWasmMs": { "min": 0.029, "median": 0.091, "p95": 0.141, "runs": 50, "avgFrameBytes": 3590 }
+  },
+  "stressPatch": {
+    "preset": "ci",
+    "origSec": 2700,
+    "newSec": 242.93,
+    "speedup": 11.11,
+    "scrubs": 1,
+    "markers": 61,
+    "ms": 626
+  },
+  "oracle": {
+    "aggregate": { "cells": 87821, "text": 100.0, "style": 100.0, "full": 100.0 },
+    "fixtures": [
+      { "file": "fixtures/public/durdraw-704212.cast", "events": 382, "checkpoints": 7, "cells": 22876, "text": 100.0, "style": 100.0, "full": 100.0 },
+      { "file": "fixtures/public/dashing-659042.cast", "events": 962, "checkpoints": 5, "cells": 11005, "text": 100.0, "style": 100.0, "full": 100.0 },
+      { "file": "fixtures/public/fedora-yum-14.cast", "events": 4786, "checkpoints": 5, "cells": 20520, "text": 100.0, "style": 100.0, "full": 100.0 },
+      { "file": "fixtures/public/cli-335480.cast", "events": 784, "checkpoints": 5, "cells": 8100, "text": 100.0, "style": 100.0, "full": 100.0 },
+      { "file": "fixtures/torture-events.cast", "events": 11, "checkpoints": 6, "cells": 10920, "text": 100.0, "style": 100.0, "full": 100.0 },
+      { "file": "fixtures/torture-split-secrets.cast", "events": 133, "checkpoints": 5, "cells": 14400, "text": 100.0, "style": 100.0, "full": 100.0 }
+    ]
+  },
+  "compat": [
+    { "file": "fixtures/public/durdraw-704212.cast", "preset": "demo", "lines": 383, "origSec": 24.02, "newSec": 16.38, "redactions": 0, "chapters": 2, "markers": 0, "commands": 2, "asciinema": "OK" },
+    { "file": "fixtures/public/dashing-659042.cast", "preset": "demo", "lines": 963, "origSec": 4.58, "newSec": 4.58, "redactions": 0, "chapters": 1, "markers": 0, "commands": 0, "asciinema": "OK" },
+    { "file": "fixtures/public/fedora-yum-14.cast", "preset": "tutorial", "lines": 4787, "origSec": 604.0, "newSec": 456.47, "redactions": 0, "chapters": 1, "markers": 0, "commands": 1, "asciinema": "OK" },
+    { "file": "fixtures/public/cli-335480.cast", "preset": "tutorial", "lines": 785, "origSec": 119.21, "newSec": 77.8, "redactions": 0, "chapters": 2, "markers": 0, "commands": 2, "asciinema": "OK" },
+    { "file": "studio/fixtures/tutorial.cast", "preset": "tutorial", "lines": 230, "origSec": 22.61, "newSec": 18, "redactions": 0, "chapters": 5, "markers": 0, "commands": 5, "asciinema": "OK" },
+    { "file": "studio/fixtures/ci-failure.cast", "preset": "ci", "lines": 193, "origSec": 23.38, "newSec": 20.19, "redactions": 3, "chapters": 1, "markers": 2, "commands": 3, "asciinema": "OK" },
+    { "file": "studio/fixtures/agent-run.cast", "preset": "agent", "lines": 233, "origSec": 28.34, "newSec": 21.49, "redactions": 2, "chapters": 1, "markers": 1, "commands": 4, "asciinema": "OK" },
+    { "file": "fixtures/torture-events.cast", "preset": "tutorial", "lines": 12, "origSec": 1.0, "newSec": 1.0, "redactions": 0, "chapters": 2, "markers": 0, "commands": 1, "asciinema": "OK" },
+    { "file": "fixtures/torture-split-secrets.cast", "preset": "incident", "lines": 134, "origSec": 1.19, "newSec": 1.19, "redactions": 9, "chapters": 1, "markers": 0, "commands": 0, "asciinema": "OK" }
+  ]
+}

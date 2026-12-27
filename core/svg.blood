@@ -1,0 +1,320 @@
+/// Draws one screen as an SVG picture, in the look of the web player. Five themes, or the colors saved in the recording.
+namespace core
+
+pub struct SvgOptions {
+    pub theme: str = "pulse"
+    pub chrome: bool = true
+    pub title: str = ""
+    pub show_cursor: bool = false
+    pub font_size: u64 = 14u64
+}
+
+priv struct ThemePalette {
+    bg: str
+    fg: str
+    ansi: [str; 16]
+}
+
+priv fn builtin_theme(name: str) -> ThemePalette {
+    if name == "catppuccin" {
+        ThemePalette {
+            bg: "#1e1e2e",
+            fg: "#cdd6f4",
+            ansi: [
+                "#45475a", "#f38ba8", "#a6e3a1", "#f9e2af",
+                "#89b4fa", "#f5c2e7", "#94e2d5", "#bac2de",
+                "#585b70", "#f38ba8", "#a6e3a1", "#f9e2af",
+                "#89b4fa", "#f5c2e7", "#94e2d5", "#a6adc8",
+            ],
+        }
+    } else if name == "gruvbox" {
+        ThemePalette {
+            bg: "#282828",
+            fg: "#ebdbb2",
+            ansi: [
+                "#282828", "#cc241d", "#98971a", "#d79921",
+                "#458588", "#b16286", "#689d6a", "#a89984",
+                "#928374", "#fb4934", "#b8bb26", "#fabd2f",
+                "#83a598", "#d3869b", "#8ec07c", "#ebdbb2",
+            ],
+        }
+    } else if name == "dracula" {
+        ThemePalette {
+            bg: "#282a36",
+            fg: "#f8f8f2",
+            ansi: [
+                "#21222c", "#ff5555", "#50fa7b", "#f1fa8c",
+                "#bd93f9", "#ff79c6", "#8be9fd", "#f8f8f2",
+                "#6272a4", "#ff6e6e", "#69ff94", "#ffffa5",
+                "#d6acff", "#ff92df", "#a4ffff", "#ffffff",
+            ],
+        }
+    } else if name == "tokyo-night" {
+        ThemePalette {
+            bg: "#1a1b26",
+            fg: "#c0caf5",
+            ansi: [
+                "#15161e", "#f7768e", "#9ece6a", "#e0af68",
+                "#7aa2f7", "#bb9af7", "#7dcfff", "#a9b1d6",
+                "#414868", "#f7768e", "#9ece6a", "#e0af68",
+                "#7aa2f7", "#bb9af7", "#7dcfff", "#c0caf5",
+            ],
+        }
+    } else {
+        // pulse, the default
+        ThemePalette {
+            bg: "#111113",
+            fg: "#dcdce1",
+            ansi: [
+                "#6b6b75", "#ff6b7c", "#7fd6a2", "#f0c674",
+                "#86b4ff", "#d7a3e8", "#7fd3dc", "#dcdce1",
+                "#8d8d96", "#ff6b7c", "#7fd6a2", "#f0c674",
+                "#86b4ff", "#d7a3e8", "#7fd3dc", "#ffffff",
+            ],
+        }
+    }
+}
+
+priv fn push_hex2(mut out: std.bytes.Bytes, v: u8) {
+    let hi = (v >> 4) & 0x0Fu8
+    let lo = v & 0x0Fu8
+    out.push_byte(if hi < 10u8 { '0' + hi } else { 'a' + (hi - 10u8) })
+    out.push_byte(if lo < 10u8 { '0' + lo } else { 'a' + (lo - 10u8) })
+}
+
+priv fn push_color_hex(mut out: std.bytes.Bytes, color: u32, pal: ThemePalette, is_fg: bool) {
+    let tag = color & COLOR_TAG_MASK
+    if tag == 0u32 {
+        out.push_str(if is_fg { pal.fg } else { pal.bg })
+        return
+    }
+    if tag == COLOR_TAG_RGB {
+        out.push_byte('#')
+        push_hex2(mut out, ((color >> 16) & 0xFFu32).to_u8())
+        push_hex2(mut out, ((color >> 8) & 0xFFu32).to_u8())
+        push_hex2(mut out, (color & 0xFFu32).to_u8())
+        return
+    }
+    let idx = color & 0xFFu32
+    if idx < 16u32 {
+        out.push_str(pal.ansi[idx.to_u64()])
+    } else if idx < 232u32 {
+        let c = idx - 16u32
+        let r_i = c / 36u32
+        let g_i = (c % 36u32) / 6u32
+        let b_i = c % 6u32
+        let r = if r_i == 0u32 { 0u8 } else { (55u32 + r_i * 40u32).to_u8() }
+        let g = if g_i == 0u32 { 0u8 } else { (55u32 + g_i * 40u32).to_u8() }
+        let b = if b_i == 0u32 { 0u8 } else { (55u32 + b_i * 40u32).to_u8() }
+        out.push_byte('#')
+        push_hex2(mut out, r)
+        push_hex2(mut out, g)
+        push_hex2(mut out, b)
+    } else {
+        let gray = (8u32 + (idx - 232u32) * 10u32).to_u8()
+        out.push_byte('#')
+        push_hex2(mut out, gray)
+        push_hex2(mut out, gray)
+        push_hex2(mut out, gray)
+    }
+}
+
+priv fn push_xml_escaped(mut out: std.bytes.Bytes, s: [u8]) {
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s[i]
+        if b == '<' { out.push_str("&lt;") }
+        else if b == '>' { out.push_str("&gt;") }
+        else if b == '&' { out.push_str("&amp;") }
+        else if b == '"' { out.push_str("&quot;") }
+        else { out.push_byte(b) }
+        i += 1u64
+    }
+}
+
+priv fn resolve_theme(ht: CastTheme, has_ht: bool, name: str) -> ThemePalette {
+    let pal = builtin_theme(name)
+    if has_ht && ht.present {
+        if ht.fg.len() > 0u64 { pal.fg = ht.fg.clone() }
+        if ht.bg.len() > 0u64 { pal.bg = ht.bg.clone() }
+        if ht.palette.len() > 0u64 {
+            let parts = ht.palette.split(":")
+            let i: u64 = 0u64
+            while i < parts.len() && i < 16u64 {
+                if parts[i].len() > 0u64 { pal.ansi[i] = parts[i].clone() }
+                i += 1u64
+            }
+        }
+    }
+    pal
+}
+
+pub fn render_svg(term: VtTerm, header_theme: CastTheme, has_header_theme: bool, opts: SvgOptions) -> str {
+    let pal = resolve_theme(header_theme, has_header_theme, opts.theme)
+    let cols = term.cols()
+    let rows = term.rows()
+    let fs = if opts.font_size == 0u64 { 14u64 } else { opts.font_size }
+    let cw: f64 = fs.to_f64() * 0.6
+    let lh: f64 = fs.to_f64() * 1.45
+    let pad_x: f64 = 20.0
+    let pad_top: f64 = if opts.chrome { 50.0 } else { 18.0 }
+    let pad_bot: f64 = 18.0
+    let width = cols.to_f64() * cw + pad_x * 2.0
+    let height = rows.to_f64() * lh + pad_top + pad_bot
+
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    out.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 ")
+    push_f64_compact(mut out, width, 1u64)
+    out.push_byte(' ')
+    push_f64_compact(mut out, height, 1u64)
+    out.push_str("\" width=\"")
+    push_f64_compact(mut out, width, 1u64)
+    out.push_str("\" height=\"")
+    push_f64_compact(mut out, height, 1u64)
+    out.push_str("\" font-family=\"ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace\" font-size=\"")
+    out.push_u64(fs)
+    out.push_str("\">")
+
+        out.push_str("<rect width=\"100%\" height=\"100%\" rx=\"16\" fill=\"")
+    out.push_str(pal.bg)
+    out.push_str("\"/>")
+
+    if opts.chrome && opts.title.len() > 0u64 {
+        out.push_str("<text x=\"20\" y=\"30\" font-family=\"Geist,system-ui,sans-serif\" font-weight=\"500\" fill=\"")
+        out.push_str(pal.fg)
+        out.push_str("\">")
+        let tb = std.bytes.of_str(opts.title)
+        push_xml_escaped(mut out, tb.view_of())
+        out.push_str("</text>")
+    }
+
+    // Background spans layer
+    let r: u64 = 0u64
+    while r < rows {
+        let ry = pad_top + r.to_f64() * lh
+        let c: u64 = 0u64
+        while c < cols {
+            let cell = term.cell_at(r, c)
+            let rev = (cell.attrs & ATTR_REVERSE) != 0u16
+            let eff_bg = if rev {
+                if cell.fg == COLOR_DEFAULT { 0x0300_0000u32 } else { cell.fg }
+            } else { cell.bg }
+            if eff_bg != COLOR_DEFAULT {
+                let start = c
+                while c + 1u64 < cols {
+                    let nc = term.cell_at(r, c + 1u64)
+                    let nrev = (nc.attrs & ATTR_REVERSE) != 0u16
+                    let nbg = if nrev {
+                        if nc.fg == COLOR_DEFAULT { 0x0300_0000u32 } else { nc.fg }
+                    } else { nc.bg }
+                    if nbg == eff_bg { c += 1u64 } else { break }
+                }
+                let span_w = (c + 1u64 - start).to_f64() * cw + 0.4
+                out.push_str("<rect x=\"")
+                push_f64_compact(mut out, pad_x + start.to_f64() * cw, 1u64)
+                out.push_str("\" y=\"")
+                push_f64_compact(mut out, ry, 1u64)
+                out.push_str("\" width=\"")
+                push_f64_compact(mut out, span_w, 1u64)
+                out.push_str("\" height=\"")
+                push_f64_compact(mut out, lh + 0.4, 1u64)
+                out.push_str("\" fill=\"")
+                if eff_bg == 0x0300_0000u32 { out.push_str(pal.fg) } else { push_color_hex(mut out, eff_bg, pal, false) }
+                out.push_str("\"/>")
+            }
+            c += 1u64
+        }
+        r += 1u64
+    }
+
+    // Optional cursor rect
+    if opts.show_cursor && term.cursor_visible() {
+        let cx = pad_x + term.cursor_col().to_f64() * cw
+        let cy = pad_top + term.cursor_row().to_f64() * lh
+        out.push_str("<rect x=\"")
+        push_f64_compact(mut out, cx, 1u64)
+        out.push_str("\" y=\"")
+        push_f64_compact(mut out, cy, 1u64)
+        out.push_str("\" width=\"")
+        push_f64_compact(mut out, cw, 1u64)
+        out.push_str("\" height=\"")
+        push_f64_compact(mut out, lh, 1u64)
+        out.push_str("\" fill=\"")
+        out.push_str(pal.fg)
+        out.push_str("\" opacity=\"0.55\"/>")
+    }
+
+    // Foreground text runs layer
+    let run_buf = std.bytes.Bytes.new()
+    r = 0u64
+    while r < rows {
+        let end_col = cols
+        while end_col > 0u64 {
+            let cell = term.cell_at(r, end_col - 1u64)
+            if cell.width == WIDTH_EMPTY || (cell.width == WIDTH_NARROW && (cell.cp == 0u32 || cell.cp == 32u32)) {
+                end_col -= 1u64
+            } else {
+                break
+            }
+        }
+        if end_col > 0u64 {
+            let ty = pad_top + r.to_f64() * lh + fs.to_f64()
+            out.push_str("<text y=\"")
+            push_f64_compact(mut out, ty, 1u64)
+            out.push_str("\" xml:space=\"preserve\">")
+            let c: u64 = 0u64
+            while c < end_col {
+                let first = term.cell_at(r, c)
+                if first.width == WIDTH_WIDE_TAIL { c += 1u64; continue }
+                let rev = (first.attrs & ATTR_REVERSE) != 0u16
+                let eff_fg = if rev {
+                    if first.bg == COLOR_DEFAULT { 0x0400_0000u32 } else { first.bg }
+                } else { first.fg }
+                let eff_attrs = first.attrs
+                let start_c = c
+                run_buf.clear()
+                while c < end_col {
+                    let cell = term.cell_at(r, c)
+                    if cell.width == WIDTH_WIDE_TAIL { c += 1u64; continue }
+                    let cr = (cell.attrs & ATTR_REVERSE) != 0u16
+                    let cfg = if cr {
+                        if cell.bg == COLOR_DEFAULT { 0x0400_0000u32 } else { cell.bg }
+                    } else { cell.fg }
+                    if cfg != eff_fg || cell.attrs != eff_attrs { break }
+                    if cell.width == WIDTH_EMPTY || cell.cp == 0u32 {
+                        run_buf.push_byte(' ')
+                    } else {
+                        push_utf8_scalar(mut run_buf, cell.cp)
+                    }
+                    c += 1u64
+                }
+                out.push_str("<tspan x=\"")
+                push_f64_compact(mut out, pad_x + start_c.to_f64() * cw, 1u64)
+                out.push_str("\" fill=\"")
+                if eff_fg == 0x0400_0000u32 { out.push_str(pal.bg) } else { push_color_hex(mut out, eff_fg, pal, true) }
+                out.push_byte('"')
+                if (eff_attrs & ATTR_BOLD) != 0u16 { out.push_str(" font-weight=\"700\"") }
+                if (eff_attrs & ATTR_ITALIC) != 0u16 { out.push_str(" font-style=\"italic\"") }
+                if (eff_attrs & ATTR_DIM) != 0u16 { out.push_str(" opacity=\"0.65\"") }
+                if (eff_attrs & (ATTR_UNDERLINE | ATTR_STRIKE)) != 0u16 {
+                    out.push_str(" text-decoration=\"")
+                    if (eff_attrs & ATTR_UNDERLINE) != 0u16 && (eff_attrs & ATTR_STRIKE) != 0u16 {
+                        out.push_str("underline line-through")
+                    } else if (eff_attrs & ATTR_UNDERLINE) != 0u16 {
+                        out.push_str("underline")
+                    } else {
+                        out.push_str("line-through")
+                    }
+                    out.push_byte('"')
+                }
+                out.push_byte('>')
+                push_xml_escaped(mut out, run_buf.view_of())
+                out.push_str("</tspan>")
+            }
+            out.push_str("</text>")
+        }
+        r += 1u64
+    }
+    out.push_str("</svg>")
+    std.text.from_utf8_lossy(out.view_of())
+}
